@@ -861,6 +861,7 @@ impl Editor {
             }
             resp.request_focus();
         }
+        let mut edge_scroll = false;
         if let Some(p) = resp.interact_pointer_pos().filter(|_| primary) {
             let line = (vs.top + ((p.y - rect.top()) / line_h) as f64).max(0.0) as usize;
             let pos = self.pos_at_x(&ctx, font, line, p.x - text_rect.left() + vs.scroll_x);
@@ -877,6 +878,16 @@ impl Editor {
             // Dragging past the top or bottom edge keeps selecting.
             if p.y < rect.top() || p.y > rect.bottom() {
                 vs.top += if p.y < rect.top() { -1.0 } else { 1.0 };
+                ctx.request_repaint();
+            }
+            // And near the left or right edge, sideways: within EDGE points of it (a maximised
+            // window's edge is the screen's, which the mouse can't pass), faster the further in.
+            const EDGE: f32 = 24.0;
+            let (into_right, into_left) = (p.x - (text_rect.right() - EDGE), (text_rect.left() + EDGE) - p.x);
+            if resp.dragged() && !pressed && (into_right > 0.0 || (into_left > 0.0 && vs.scroll_x > 0.0)) {
+                let step = |d: f32| (d * 0.6).clamp(2.0, 80.0);
+                vs.scroll_x += if into_right > 0.0 { step(into_right) } else { -step(into_left) };
+                edge_scroll = true;
                 ctx.request_repaint();
             }
         }
@@ -919,6 +930,7 @@ impl Editor {
         let sel = self.selection();
         let cur_line = self.doc.line_of(self.cursor);
         let space = width(&ctx, font, b" ");
+        let mut widest = 0.0f32;
         for i in 0..=rows + 1 {
             let n = first + i;
             if n >= lines {
@@ -948,7 +960,9 @@ impl Editor {
                 }
                 text.rect_filled(Rect::from_min_max(pos2(a, y), pos2(z, y + line_h)), 2.0, t.selection);
             }
-            text.galley(pos2(x0, y + pad), ctx.fonts_mut(|f| f.layout_no_wrap(display(&b), font.clone(), fg)), fg);
+            let g = ctx.fonts_mut(|f| f.layout_no_wrap(display(&b), font.clone(), fg));
+            widest = widest.max(g.size().x);
+            text.galley(pos2(x0, y + pad), g, fg);
             if n == cur_line {
                 let cx = x0 + width(&ctx, font, &b[..self.cursor.saturating_sub(s).min(b.len())]);
                 let c = if active { t.cursor } else { t.cursor.gamma_multiply(0.35) };
@@ -958,6 +972,12 @@ impl Editor {
                 let c = if n == cur_line { fg.gamma_multiply(0.7) } else { t.numbers };
                 gutter.text(pos2(text_rect.left() - 14.0, y + pad), Align2::RIGHT_TOP, (n + 1).to_string(), font.clone(), c);
             }
+        }
+
+        // Selecting sideways stops a little past the end of the longest line on screen, not
+        // in endless empty space.
+        if edge_scroll {
+            vs.scroll_x = vs.scroll_x.min((widest + 4.0 * space - text_rect.width()).max(0.0));
         }
 
         // Scrollbar thumb, drawn last so it sits on top
@@ -1050,6 +1070,47 @@ mod tests {
         assert_eq!(e.selection(), Some(0..4));
         assert_eq!(text(&e), "]la[ beta\r\ngamma $X");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Drag-selecting to the right edge of a long line scrolls sideways and keeps extending the
+    /// selection; it stops a little past the end of the line.
+    #[test]
+    fn drag_select_scrolls_sideways() {
+        use egui::{PointerButton, RawInput};
+        let mut e = Editor::new(0);
+        e.insert(&[b"start ".as_slice(), &b"x".repeat(3000), b" end\nshort"].concat(), false);
+        (e.cursor, e.anchor) = (0, None);
+        let ctx = egui::Context::default();
+        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, highlight: None };
+        let mut vs = PaneView::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
+        let frame = |events: Vec<Event>, vs: &mut PaneView, e: &mut Editor| {
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                e.draw(ui, &view, true, vs);
+            });
+        };
+        let button = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let start = pos2(100.0, 10.0);
+        frame(vec![Event::PointerMoved(start)], &mut vs, &mut e);
+        frame(vec![button(start, true)], &mut vs, &mut e);
+        let edge = pos2(785.0, 12.0); // inside the right edge zone, just left of the scrollbar
+        frame(vec![Event::PointerMoved(pos2(400.0, 11.0))], &mut vs, &mut e);
+        frame(vec![Event::PointerMoved(edge)], &mut vs, &mut e);
+        for _ in 0..400 {
+            frame(vec![], &mut vs, &mut e); // mouse held still at the edge
+        }
+        assert!(vs.scroll_x > 1000.0, "scrolled only {}", vs.scroll_x);
+        let sel = e.selection().unwrap();
+        assert!(sel.start < 20 && sel.end > 300, "selection {sel:?}");
+        // Held long enough, it reaches the end of the line and stops there.
+        for _ in 0..5000 {
+            frame(vec![], &mut vs, &mut e);
+        }
+        let line_w = width(&ctx, &view.font, &e.doc.bytes(0..e.doc.line_end(0)));
+        assert!(vs.scroll_x < line_w, "{} past a {line_w} line", vs.scroll_x);
+        assert_eq!(e.selection().unwrap().end, e.doc.line_end(0));
+        frame(vec![button(edge, false)], &mut vs, &mut e);
     }
 
     #[test]
