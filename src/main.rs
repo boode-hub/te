@@ -903,6 +903,15 @@ impl App {
         if kept {
             self.save_session(ctx, true); // files just saved or reopened
         }
+        // Closing for real: everything is on disk. If tearing down the window or the GPU hangs
+        // (seen on DirectX 12), a windowless te would hold the session lock, so the next te
+        // couldn't reopen the tabs. Don't wait for it.
+        if !cfg!(test) {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                std::process::exit(0);
+            });
+        }
     }
 
     fn add_recent(&mut self, p: &Path) {
@@ -2233,6 +2242,13 @@ impl eframe::App for App {
     /// te-crash.log (by the hook in `main`), that frame is dropped, and te keeps running.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.guarded_frame(ui);
+    }
+
+    /// Called after the close was accepted and before the GPU teardown, which can hang: settings
+    /// and the session are already written, so leave now.
+    fn on_exit(&mut self) {
+        self.stop_search();
+        std::process::exit(0);
     }
 }
 
