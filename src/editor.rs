@@ -1,7 +1,8 @@
 //! One open document (a tab): its text, cursor, scroll position and undo history, plus drawing it.
 
 use crate::doc::{self, Doc, Loading, Piece};
-use eframe::egui::{self, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Rect, Sense, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Event, FontId, Galley, Key, Modifiers, Rect, Sense, Vec2, pos2, vec2};
+use eframe::egui::text::{CCursor, CharIndex};
 use regex::bytes::{NoExpand, Regex};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -73,6 +74,8 @@ pub struct View<'a> {
     pub theme: Theme,
     pub gutter: bool,
     pub spacing: f32,
+    /// Wrap long lines at the pane's width instead of scrolling sideways.
+    pub wrap: bool,
     pub highlight: Option<&'a Regex>,
 }
 
@@ -114,6 +117,8 @@ pub struct Editor {
     redo: Vec<(Vec<Piece>, usize)>,
     typing: bool,
     rows: usize,
+    /// Wrap width of the active pane (infinite when not wrapping), for Up/Down.
+    wrap_w: f32,
     /// Message for the status bar, taken by the app each frame.
     pub msg: Option<String>,
     /// A find-next running in the background: its result (None = cancelled) and its cancel flag.
@@ -136,6 +141,37 @@ fn byte_of_display(b: &[u8], ci: usize) -> usize {
         }
     }
     b.len()
+}
+
+/// Display-char index of byte offset `bi` in `b` (inverse of `byte_of_display`).
+fn char_of(b: &[u8], bi: usize) -> usize {
+    display(&b[..bi.min(b.len())]).chars().count()
+}
+
+/// Rects (relative to the galley) covering display chars `a..z`, one per wrapped row they touch.
+fn spans(g: &Galley, a: usize, z: usize) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut r0 = 0;
+    for (i, row) in g.rows.iter().enumerate() {
+        let r1 = r0 + row.char_count_excluding_newline().0;
+        // A range starting right at a wrap point belongs to the next row, not this one's end.
+        if a <= r1 && z >= r0 && (a < r1 || a == z || i + 1 == g.rows.len()) {
+            let x = |c: usize| row.pos.x + row.x_offset(CharIndex(c.clamp(r0, r1) - r0));
+            out.push(Rect::from_min_max(pos2(x(a), row.min_y()), pos2(x(z), row.max_y())));
+        }
+        r0 += row.char_count_including_newline().0;
+    }
+    out
+}
+
+/// What laying out a line depends on: the font, wrap width (infinite = no wrap) and row metrics.
+struct Lay<'a> {
+    ctx: &'a egui::Context,
+    font: &'a FontId,
+    wrap: f32,
+    row_h: f32,
+    /// Extra height per line from line spacing.
+    extra: f32,
 }
 
 /// One find-next: from `from` to the end (or start), then wrapped around. `None` if cancelled.
@@ -204,6 +240,7 @@ impl Editor {
             redo: Vec::new(),
             typing: false,
             rows: 30,
+            wrap_w: f32::INFINITY,
             msg: None,
             finding: None,
         }
@@ -705,15 +742,58 @@ impl Editor {
         (s, self.doc.bytes(s..e))
     }
 
-    fn x_of(&self, ctx: &egui::Context, font: &FontId, pos: usize) -> f32 {
-        let (s, b) = self.line_bytes(self.doc.line_of(pos));
-        width(ctx, font, &b[..pos.saturating_sub(s).min(b.len())])
+    /// Line `n` laid out (wrapped at `l.wrap`): its start offset, its bytes and the galley.
+    fn galley(&self, l: &Lay, n: usize) -> (usize, Vec<u8>, Arc<Galley>) {
+        let (s, b) = self.line_bytes(n.min(self.doc.line_count() - 1));
+        let g = l.ctx.fonts_mut(|f| f.layout(display(&b), l.font.clone(), Color32::PLACEHOLDER, l.wrap));
+        (s, b, g)
     }
 
-    fn pos_at_x(&self, ctx: &egui::Context, font: &FontId, line: usize, x: f32) -> usize {
-        let (s, b) = self.line_bytes(line.min(self.doc.line_count() - 1));
-        let g = ctx.fonts_mut(|f| f.layout_no_wrap(display(&b), font.clone(), Color32::WHITE));
-        s + byte_of_display(&b, g.cursor_from_pos(vec2(x, 0.0)).index.0)
+    /// Height line `n` takes on screen: one row per wrapped row, plus the line spacing.
+    fn height(&self, l: &Lay, n: usize) -> f32 {
+        self.galley(l, n).2.size().y.max(l.row_h) + l.extra
+    }
+
+    /// Byte offset nearest to point `p` (relative to the line's galley) on line `n`.
+    fn pos_at(&self, l: &Lay, n: usize, p: Vec2) -> usize {
+        let (s, b, g) = self.galley(l, n);
+        s + byte_of_display(&b, g.cursor_from_pos(p).index.0)
+    }
+
+    /// The cursor's line, its galley and the caret's (zero-width) rect within that galley.
+    fn caret(&self, l: &Lay) -> (usize, Arc<Galley>, Rect) {
+        let n = self.doc.line_of(self.cursor);
+        let (s, b, g) = self.galley(l, n);
+        let r = g.pos_from_cursor(CCursor { index: CharIndex(char_of(&b, self.cursor.saturating_sub(s))), prefer_next_row: true });
+        (n, g, r)
+    }
+
+    /// Byte offset under screen point `p`, for a pane scrolled to `vs` whose text starts at `origin`.
+    fn hit(&self, l: &Lay, vs: &PaneView, origin: egui::Pos2, p: egui::Pos2) -> usize {
+        let lines = self.doc.line_count();
+        let mut n = (vs.top.floor() as usize).min(lines - 1);
+        let mut y = origin.y - (vs.top - n as f64) as f32 * self.height(l, n);
+        while n + 1 < lines && p.y >= y + self.height(l, n) {
+            y += self.height(l, n);
+            n += 1;
+        }
+        self.pos_at(l, n, vec2(p.x - origin.x + vs.scroll_x, p.y - y - l.extra / 2.0))
+    }
+
+    /// Scroll position `top` moved by `px` points (down if positive), across lines of any height.
+    fn scroll_by(&self, l: &Lay, top: f64, px: f32) -> f64 {
+        let last = self.doc.line_count() - 1;
+        let mut n = (top.floor() as usize).min(last);
+        let mut y = (top - n as f64) as f32 * self.height(l, n) + px;
+        while y >= self.height(l, n) && n < last {
+            y -= self.height(l, n);
+            n += 1;
+        }
+        while y < 0.0 && n > 0 {
+            n -= 1;
+            y += self.height(l, n);
+        }
+        n as f64 + (y.max(0.0) / self.height(l, n)).min(0.999) as f64
     }
 
     pub fn line_col(&self) -> (usize, usize) {
@@ -754,9 +834,18 @@ impl Editor {
                     Key::PageUp => -page,
                     _ => page,
                 };
-                let target = vertical(delta);
-                let x = self.goal_x.unwrap_or_else(|| self.x_of(ctx, font, self.cursor));
-                let pos = self.pos_at_x(ctx, font, target, x);
+                let l = Lay { ctx, font, wrap: self.wrap_w, row_h: 0.0, extra: 0.0 };
+                let (_, g, here) = self.caret(&l);
+                let x = self.goal_x.unwrap_or(here.min.x);
+                // Up/Down first move between the wrapped rows of a long line.
+                let y = here.center().y + delta as f32 * here.height();
+                let pos = if delta.abs() == 1 && y > 0.0 && y < g.size().y {
+                    self.pos_at(&l, line, vec2(x, y))
+                } else {
+                    let target = vertical(delta);
+                    let y = if delta < 0 && target < line { self.galley(&l, target).2.size().y - 1.0 } else { 0.0 };
+                    self.pos_at(&l, target, vec2(x, y))
+                };
                 if matches!(key, Key::PageUp | Key::PageDown) {
                     self.pending_top = Some((self.top + delta as f64).max(0.0));
                 }
@@ -835,27 +924,33 @@ impl Editor {
             self.rows = rows;
         }
         let max_top = (lines - 1) as f64;
+        let wrap = if v.wrap { (text_rect.width() - 8.0).max(width(&ctx, font, b"00")) } else { f32::INFINITY };
+        if active {
+            self.wrap_w = wrap;
+        }
+        let l = Lay { ctx: &ctx, font, wrap, row_h, extra: line_h - row_h };
+        let origin = pos2(text_rect.left(), rect.top());
 
         // Mouse
         if resp.hovered() {
             let d = ctx.input(|i| i.smooth_scroll_delta);
-            vs.top -= (d.y / line_h) as f64;
-            vs.scroll_x -= d.x;
+            if d.y != 0.0 {
+                vs.top = self.scroll_by(&l, vs.top, -d.y);
+            }
+            if !v.wrap {
+                vs.scroll_x -= d.x;
+            }
         }
         // Only the left button places the cursor and selects; the right button opens the menu.
         let primary = ctx.input(|i| {
             use egui::PointerButton::Primary;
             i.pointer.button_down(Primary) || i.pointer.button_pressed(Primary) || i.pointer.button_released(Primary)
         });
-        let at = |p: egui::Pos2| -> usize {
-            let line = (vs.top + ((p.y - rect.top()) / line_h) as f64).max(0.0) as usize;
-            self.pos_at_x(&ctx, font, line, p.x - text_rect.left() + vs.scroll_x)
-        };
         // Right-clicking inside the selection keeps it (for the menu); outside, moves the cursor there.
         if resp.secondary_clicked()
             && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
         {
-            let pos = at(p);
+            let pos = self.hit(&l, vs, origin, p);
             if !self.selection().is_some_and(|r| r.contains(&pos) || r.end == pos) {
                 (self.cursor, self.anchor) = (pos, None);
             }
@@ -863,8 +958,7 @@ impl Editor {
         }
         let mut edge_scroll = false;
         if let Some(p) = resp.interact_pointer_pos().filter(|_| primary) {
-            let line = (vs.top + ((p.y - rect.top()) / line_h) as f64).max(0.0) as usize;
-            let pos = self.pos_at_x(&ctx, font, line, p.x - text_rect.left() + vs.scroll_x);
+            let pos = self.hit(&l, vs, origin, p);
             let (pressed, shift) = ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers.shift));
             if pressed && !shift {
                 self.anchor = Some(pos);
@@ -884,7 +978,7 @@ impl Editor {
             // window's edge is the screen's, which the mouse can't pass), faster the further in.
             const EDGE: f32 = 24.0;
             let (into_right, into_left) = (p.x - (text_rect.right() - EDGE), (text_rect.left() + EDGE) - p.x);
-            if resp.dragged() && !pressed && (into_right > 0.0 || (into_left > 0.0 && vs.scroll_x > 0.0)) {
+            if !v.wrap && resp.dragged() && !pressed && (into_right > 0.0 || (into_left > 0.0 && vs.scroll_x > 0.0)) {
                 let step = |d: f32| (d * 0.6).clamp(2.0, 80.0);
                 vs.scroll_x += if into_right > 0.0 { step(into_right) } else { -step(into_left) };
                 edge_scroll = true;
@@ -894,14 +988,36 @@ impl Editor {
 
         // Keep the cursor on screen after keyboard moves (in the pane being typed in)
         if active && std::mem::take(&mut self.follow) {
-            let cl = self.doc.line_of(self.cursor) as f64;
-            let rows = rows as f64;
-            if cl < vs.top {
-                vs.top = (cl - rows / 3.0).max(0.0).min(cl);
-            } else if cl > vs.top + rows - 1.0 {
-                vs.top = cl - rows + 1.0;
+            let (cl, _, caret) = self.caret(&l);
+            if v.wrap {
+                // Lines have different heights: measure down to the cursor's row.
+                let first = vs.top.floor() as usize;
+                let hidden = (vs.top - first as f64) as f32 * self.height(&l, first);
+                if cl < first || (cl == first && caret.min.y < hidden) {
+                    vs.top = cl as f64 + (caret.min.y / self.height(&l, cl)) as f64;
+                } else {
+                    if cl > first + rows {
+                        vs.top = cl as f64;
+                    }
+                    let first = vs.top.floor() as usize;
+                    let mut y = -(vs.top - first as f64) as f32 * self.height(&l, first);
+                    for n in first..cl {
+                        y += self.height(&l, n);
+                    }
+                    let below = y + caret.max.y + l.extra - rect.height();
+                    if below > 0.0 {
+                        vs.top = self.scroll_by(&l, vs.top, below);
+                    }
+                }
+            } else {
+                let (cl, rows) = (cl as f64, rows as f64);
+                if cl < vs.top {
+                    vs.top = (cl - rows / 3.0).max(0.0).min(cl);
+                } else if cl > vs.top + rows - 1.0 {
+                    vs.top = cl - rows + 1.0;
+                }
             }
-            let cx = self.x_of(&ctx, font, self.cursor);
+            let cx = caret.min.x;
             let w = text_rect.width();
             if cx < vs.scroll_x {
                 vs.scroll_x = (cx - w * 0.25).max(0.0);
@@ -919,65 +1035,99 @@ impl Editor {
             vs.top = t as f64 * max_top;
         }
         vs.top = vs.top.clamp(0.0, max_top);
-        vs.scroll_x = vs.scroll_x.max(0.0);
+        vs.scroll_x = if v.wrap { 0.0 } else { vs.scroll_x.max(0.0) };
 
         // Text
         let gutter = ui.painter_at(Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom())));
         let text = ui.painter_at(text_rect);
         let first = vs.top.floor() as usize;
-        let frac = (vs.top - first as f64) as f32;
         let x0 = text_rect.left() - vs.scroll_x;
         let sel = self.selection();
         let cur_line = self.doc.line_of(self.cursor);
         let space = width(&ctx, font, b" ");
         let mut widest = 0.0f32;
-        for i in 0..=rows + 1 {
-            let n = first + i;
-            if n >= lines {
-                break;
-            }
-            let y = rect.top() + (i as f32 - frac) * line_h;
-            let (s, b) = self.line_bytes(n);
+        let mut y = rect.top() - (vs.top - first as f64) as f32 * self.height(&l, first);
+        let mut n = first;
+        while n < lines && y < rect.bottom() {
+            let (s, b, g) = self.galley(&l, n);
+            let h = g.size().y.max(row_h) + l.extra;
             let le = s + b.len();
-            let span = |a: usize, z: usize| (x0 + width(&ctx, font, &b[..a]), x0 + width(&ctx, font, &b[..z]));
+            let o = pos2(x0, y + pad); // where the galley is drawn
+            // A galley rect on screen, stretched over the line spacing at the line's top and bottom.
+            let place = |r: Rect| {
+                let top = if r.top() < 0.5 { y } else { o.y + r.top() };
+                let bottom = if r.bottom() > g.size().y - 0.5 { y + h } else { o.y + r.bottom() };
+                Rect::from_min_max(pos2(o.x + r.left(), top), pos2(o.x + r.right(), bottom))
+            };
+            let span = |a: usize, z: usize| spans(&g, char_of(&b, a), char_of(&b, z)).into_iter().map(place);
             if n == cur_line && active {
-                let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width() - bar_w, line_h));
+                let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width() - bar_w, h));
                 ui.painter_at(rect).rect_filled(r, 0.0, t.line);
             }
             if let Some(re) = v.highlight {
                 for m in re.find_iter(&b).take(200) {
-                    let (a, z) = span(m.start(), m.end());
-                    text.rect_stroke(Rect::from_min_max(pos2(a, y + 1.0), pos2(z.max(a + 2.0), y + line_h - 1.0)), 2.0, (1.0, t.matches), egui::StrokeKind::Inside);
+                    for r in span(m.start(), m.end()) {
+                        let r = Rect::from_min_max(pos2(r.left(), r.top() + 1.0), pos2(r.right().max(r.left() + 2.0), r.bottom() - 1.0));
+                        text.rect_stroke(r, 2.0, (1.0, t.matches), egui::StrokeKind::Inside);
+                    }
                 }
             }
             if let Some(r) = &sel
                 && r.start <= le
                 && r.end > s
             {
-                let (a, mut z) = span(r.start.max(s) - s, r.end.min(le) - s);
-                if r.end > le {
-                    z += space;
+                let mut rs: Vec<Rect> = span(r.start.max(s) - s, r.end.min(le) - s).collect();
+                if r.end > le
+                    && let Some(last) = rs.last_mut()
+                {
+                    last.max.x += space;
                 }
-                text.rect_filled(Rect::from_min_max(pos2(a, y), pos2(z, y + line_h)), 2.0, t.selection);
+                for r in rs {
+                    text.rect_filled(r, 2.0, t.selection);
+                }
             }
-            let g = ctx.fonts_mut(|f| f.layout_no_wrap(display(&b), font.clone(), fg));
             widest = widest.max(g.size().x);
-            text.galley(pos2(x0, y + pad), g, fg);
             if n == cur_line {
-                let cx = x0 + width(&ctx, font, &b[..self.cursor.saturating_sub(s).min(b.len())]);
-                let c = if active { t.cursor } else { t.cursor.gamma_multiply(0.35) };
-                text.rect_filled(Rect::from_min_size(pos2(cx - 1.0, y), vec2(2.0, line_h)), 1.0, c);
+                let c = g.pos_from_cursor(CCursor { index: CharIndex(char_of(&b, self.cursor.saturating_sub(s))), prefer_next_row: true });
+                let c = place(c);
+                let colour = if active { t.cursor } else { t.cursor.gamma_multiply(0.35) };
+                text.rect_filled(Rect::from_min_max(pos2(c.left() - 1.0, c.top()), pos2(c.left() + 1.0, c.bottom())), 1.0, colour);
             }
+            text.galley(o, g.clone(), fg);
             if v.gutter {
                 let c = if n == cur_line { fg.gamma_multiply(0.7) } else { t.numbers };
                 gutter.text(pos2(text_rect.left() - 14.0, y + pad), Align2::RIGHT_TOP, (n + 1).to_string(), font.clone(), c);
             }
+            y += h;
+            n += 1;
         }
 
         // Selecting sideways stops a little past the end of the longest line on screen, not
         // in endless empty space.
         if edge_scroll {
             vs.scroll_x = vs.scroll_x.min((widest + 4.0 * space - text_rect.width()).max(0.0));
+        }
+
+        // Sideways scrollbar along the bottom, when the lines on screen are wider than the pane.
+        let content_w = widest + 4.0 * space;
+        let mut hbar = None;
+        if !v.wrap && (content_w > text_rect.width() || vs.scroll_x > 0.0) {
+            let content_w = content_w.max(vs.scroll_x + text_rect.width());
+            let htrack = Rect::from_min_max(pos2(text_rect.left(), rect.bottom() - bar_w), pos2(text_rect.right(), rect.bottom()));
+            let thumb_w = (htrack.width() * text_rect.width() / content_w).max(28.0).min(htrack.width());
+            let room = (htrack.width() - thumb_w).max(1.0);
+            let max_x = content_w - text_rect.width();
+            let b = ui.interact(htrack, id.with("hbar"), Sense::click_and_drag());
+            if let Some(p) = b.interact_pointer_pos() {
+                let t = ((p.x - htrack.left() - thumb_w / 2.0) / room).clamp(0.0, 1.0);
+                vs.scroll_x = t * max_x;
+                ctx.request_repaint();
+            }
+            let x = htrack.left() + (vs.scroll_x / max_x).clamp(0.0, 1.0) * room;
+            let alpha = if b.hovered() || b.dragged() { 0.35 } else { 0.14 };
+            let thumb = Rect::from_min_size(pos2(x, htrack.top() + 2.0), vec2(thumb_w, bar_w - 4.0));
+            ui.painter().rect_filled(thumb, CornerRadius::same(4), fg.gamma_multiply(alpha));
+            hbar = Some(b);
         }
 
         // Scrollbar thumb, drawn last so it sits on top
@@ -990,7 +1140,11 @@ impl Editor {
         if active {
             (self.top, self.scroll_x) = (vs.top, vs.scroll_x);
         }
-        resp.union(bar)
+        let resp = resp.union(bar);
+        match hbar {
+            Some(h) => resp.union(h),
+            None => resp,
+        }
     }
 }
 
@@ -1081,7 +1235,7 @@ mod tests {
         e.insert(&[b"start ".as_slice(), &b"x".repeat(3000), b" end\nshort"].concat(), false);
         (e.cursor, e.anchor) = (0, None);
         let ctx = egui::Context::default();
-        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, highlight: None };
+        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: false, highlight: None };
         let mut vs = PaneView::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
         let frame = |events: Vec<Event>, vs: &mut PaneView, e: &mut Editor| {
@@ -1111,6 +1265,58 @@ mod tests {
         assert!(vs.scroll_x < line_w, "{} past a {line_w} line", vs.scroll_x);
         assert_eq!(e.selection().unwrap().end, e.doc.line_end(0));
         frame(vec![button(edge, false)], &mut vs, &mut e);
+
+        // The sideways scrollbar along the bottom: dragging its thumb to the left scrolls back.
+        let bar = pos2(400.0, 395.0);
+        frame(vec![Event::PointerMoved(bar)], &mut vs, &mut e);
+        frame(vec![button(bar, true)], &mut vs, &mut e);
+        frame(vec![Event::PointerMoved(pos2(0.0, 395.0))], &mut vs, &mut e);
+        frame(vec![button(pos2(0.0, 395.0), false)], &mut vs, &mut e);
+        assert_eq!(vs.scroll_x, 0.0);
+    }
+
+    /// With word wrap a long line takes several rows: no sideways scrolling, clicks below the
+    /// first row land further along the same line, and Up/Down move between its rows.
+    #[test]
+    fn word_wrap() {
+        use egui::{PointerButton, RawInput};
+        let mut e = Editor::new(0);
+        e.insert(&[b"word ".repeat(400).as_slice(), b"\nshort"].concat(), false);
+        (e.cursor, e.anchor) = (0, None);
+        let ctx = egui::Context::default();
+        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: true, highlight: None };
+        let mut vs = PaneView { top: 0.0, scroll_x: 50.0 };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let frame = |events: Vec<Event>, vs: &mut PaneView, e: &mut Editor| {
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                e.draw(ui, &view, true, vs);
+            });
+        };
+        let click = |p| {
+            let b = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            vec![Event::PointerMoved(p), b(true), b(false)]
+        };
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        frame(vec![], &mut vs, &mut e);
+        frame(vec![], &mut vs, &mut e);
+        assert_eq!(vs.scroll_x, 0.0);
+        let first_end = e.doc.line_end(0);
+        // Third row of the long line.
+        frame(click(pos2(200.0, 50.0)), &mut vs, &mut e);
+        assert!(e.cursor > 100 && e.cursor < first_end, "clicked to {}", e.cursor);
+        // Down from the start stays on the long line, one row on.
+        e.cursor = 0;
+        frame(key(Key::ArrowDown), &mut vs, &mut e);
+        assert!(e.cursor > 50 && e.cursor < 150, "down went to {}", e.cursor);
+        frame(key(Key::ArrowUp), &mut vs, &mut e);
+        assert_eq!(e.cursor, 0);
+        // The short line sits below all the rows of the long one.
+        frame(click(pos2(100.0, 590.0)), &mut vs, &mut e);
+        assert!(e.cursor > first_end, "clicked to {}", e.cursor);
+        // Up from it lands on the long line's last row, not its first.
+        frame(key(Key::ArrowUp), &mut vs, &mut e);
+        assert!(e.cursor > first_end - 150 && e.cursor < first_end, "up went to {}", e.cursor);
     }
 
     #[test]

@@ -69,6 +69,7 @@ struct Settings {
     t: Theme,
     gutter: bool,
     spacing: f32,
+    wrap: bool,
     recent: Vec<String>,
     custom: [u32; 16],
 }
@@ -87,6 +88,7 @@ impl Settings {
             t: preset(0),
             gutter: true,
             spacing: 1.25,
+            wrap: false,
             recent: Vec::new(),
             custom: [0xFFFFFF; 16],
         }
@@ -111,6 +113,7 @@ impl Settings {
                 // a spacing of 0 makes every line 0 points tall. Keep the sliders' ranges.
                 "size" => self.size = in_range(v, 6.0, 96.0).unwrap_or(self.size),
                 "gutter" => self.gutter = v == "1",
+                "wrap" => self.wrap = v == "1",
                 "spacing" => self.spacing = in_range(v, 1.0, 2.5).unwrap_or(self.spacing),
                 "recent" if recent.len() < RECENT_MAX => recent.push(v.to_string()),
                 "custom" => {
@@ -141,8 +144,8 @@ impl Settings {
     /// Everything a profile holds: font, sizes and every colour (not the recent-files list).
     fn style(&self) -> String {
         let mut out = format!(
-            "font={}\nfont_path={}\nsize={}\ngutter={}\nspacing={}\n",
-            self.font, self.font_path, self.size, self.gutter as u8, self.spacing
+            "font={}\nfont_path={}\nsize={}\ngutter={}\nspacing={}\nwrap={}\n",
+            self.font, self.font_path, self.size, self.gutter as u8, self.spacing, self.wrap as u8
         );
         let mut t = self.t;
         for (_, key, c) in t.slots() {
@@ -1031,6 +1034,9 @@ impl App {
         } else if k(none, Key::F3) {
             self.find_next(true);
         }
+        if k(Modifiers::ALT, Key::Z) {
+            self.s.wrap = !self.s.wrap;
+        }
         if k(cmd, Key::B) {
             self.tree_open = !self.tree_open;
         }
@@ -1226,6 +1232,7 @@ impl App {
                 ui.add(egui::Checkbox::new(&mut self.tree_open, "Folder panel     Ctrl+B"));
                 ui.checkbox(&mut self.results_open, "Search results");
                 ui.checkbox(&mut self.s.gutter, "Line numbers");
+                ui.add(egui::Checkbox::new(&mut self.s.wrap, "Word wrap        Alt+Z"));
                 ui.separator();
                 if item(ui, "Zoom in", "Ctrl+=") {
                     self.s.size = (self.s.size + 1.0).min(96.0);
@@ -1856,7 +1863,7 @@ impl App {
                 self.pane_re[p] = (self.pane_find[p].clone(), Query { text: self.pane_find[p].clone(), ..Default::default() }.build().ok());
             }
             let pane_re = self.pane_re[p].1.clone();
-            let view = View { font: font.clone(), theme, gutter: self.s.gutter, spacing: self.s.spacing, highlight: pane_re.as_ref().or(hl.as_ref()) };
+            let view = View { font: font.clone(), theme, gutter: self.s.gutter, spacing: self.s.spacing, wrap: self.s.wrap, highlight: pane_re.as_ref().or(hl.as_ref()) };
             let ed = &mut self.tabs[tab];
             let vs = self.views.entry((p, ed.id)).or_insert(PaneView { top: ed.top, scroll_x: ed.scroll_x });
             let resp = ed.draw(&mut child, &view, p == self.active, vs);
