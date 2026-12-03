@@ -438,7 +438,41 @@ fn json_pretty(b: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn json_value(b: &[u8]) -> Result<serde_json::Value, String> {
-    serde_json::from_str(text(b)?).map_err(|e| format!("invalid JSON: {e}"))
+    let s = text(b)?;
+    let v = serde_json::from_str(s).map_err(|e| format!("invalid JSON: {e}"))?;
+    if let Some(n) = big_integer(s) {
+        return Err(format!("{n} is too big to convert exactly (only JSON pretty print and minify keep it)"));
+    }
+    Ok(v)
+}
+
+/// The first integer in JSON text `s` too big for 64 bits, which converting through values would
+/// silently round (YAML and TOML hold at most 64-bit integers).
+fn big_integer(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_str = false,
+                _ => {}
+            }
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'-' || c.is_ascii_digit() {
+            let n = i + b[i..].iter().take_while(|c| c.is_ascii_alphanumeric() || b"-+.".contains(c)).count();
+            let lit = &s[i..n];
+            if !lit.contains(['.', 'e', 'E']) && lit.parse::<i64>().is_err() && lit.parse::<u64>().is_err() {
+                return Some(lit);
+            }
+            i = n;
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn to_json(v: &serde_json::Value) -> Result<Vec<u8>, String> {
@@ -468,9 +502,7 @@ fn markup_tokens(s: &str, html: bool) -> Vec<Tok<'_>> {
     while i < b.len() {
         if b[i] != b'<' {
             let j = s[i..].find('<').map_or(s.len(), |k| i + k);
-            if !s[i..j].trim().is_empty() {
-                out.push(Tok::Text(&s[i..j]));
-            }
+            out.push(Tok::Text(&s[i..j]));
             i = j;
             continue;
         }
@@ -481,7 +513,8 @@ fn markup_tokens(s: &str, html: bool) -> Vec<Tok<'_>> {
         } else if rest.starts_with("<![CDATA[") {
             until("]]>", 9)
         } else {
-            let (mut k, mut quote) = (i + 1, 0u8);
+            // `[...]` in a DOCTYPE holds whole declarations, `>` and all.
+            let (mut k, mut quote, mut bracket) = (i + 1, 0u8, 0usize);
             while k < b.len() {
                 let c = b[k];
                 if quote != 0 {
@@ -490,7 +523,11 @@ fn markup_tokens(s: &str, html: bool) -> Vec<Tok<'_>> {
                     }
                 } else if c == b'"' || c == b'\'' {
                     quote = c;
-                } else if c == b'>' {
+                } else if c == b'[' && rest.starts_with("<!") {
+                    bracket += 1;
+                } else if c == b']' {
+                    bracket = bracket.saturating_sub(1);
+                } else if c == b'>' && bracket == 0 {
                     break;
                 }
                 k += 1;
@@ -527,17 +564,36 @@ fn markup_tokens(s: &str, html: bool) -> Vec<Tok<'_>> {
 
 const MAX_INDENT: usize = 32;
 
+/// Elements HTML lets you leave open: a new one closes the previous one of its kind.
+const SELF_ENDING: &[&str] = &["li", "p", "option", "tr", "td", "th", "dt", "dd"];
+
+/// Whitespace runs as one space. HTML keeps a space at either end (it separates words); XML
+/// text is trimmed.
+fn collapse(x: &str, html: bool) -> String {
+    let mid = x.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !html {
+        return mid;
+    }
+    if mid.is_empty() {
+        return if x.is_empty() { String::new() } else { " ".into() };
+    }
+    let (a, z) = (x.starts_with(char::is_whitespace), x.ends_with(char::is_whitespace));
+    format!("{}{mid}{}", if a { " " } else { "" }, if z { " " } else { "" })
+}
+
 fn markup(b: &[u8], html: bool, pretty: bool) -> Result<Vec<u8>, String> {
     let t = markup_tokens(text(b)?, html);
     let mut out = String::with_capacity(b.len() + b.len() / 4);
-    let mut depth = 0usize;
+    // Open elements; the indent is how many. A close tag pops back to its own open tag, so
+    // missing or stray close tags don't shift everything after them.
+    let mut open: Vec<&str> = Vec::new();
     let line = |out: &mut String, depth: usize, x: &str| {
         if pretty {
             if !out.is_empty() {
                 out.push('\n');
             }
-            // Unclosed tags (<p>, <li> in HTML) keep deepening; past this, lines stop moving right,
-            // or a page with thousands of them would grow to gigabytes of spaces.
+            // Past this, lines stop moving right, or thousands of nested tags would grow the
+            // output to gigabytes of spaces.
             out.push_str(&"    ".repeat(depth.min(MAX_INDENT)));
         }
         out.push_str(x);
@@ -546,16 +602,31 @@ fn markup(b: &[u8], html: bool, pretty: bool) -> Result<Vec<u8>, String> {
     while k < t.len() {
         match &t[k] {
             Tok::Open(tag, name) => {
-                // <a>short text</a> and <a></a> stay on one line
-                if let (Some(Tok::Text(x)), Some(Tok::Close(c, n))) = (t.get(k + 1), t.get(k + 2))
+                if html && SELF_ENDING.contains(&name.as_str()) && open.last() == Some(&name.as_str()) {
+                    open.pop();
+                }
+                let depth = open.len();
+                let (next, after) = (t.get(k + 1), t.get(k + 2));
+                // <pre> and <textarea> keep their text exactly.
+                if let (Some(Tok::Script(x)), Some(Tok::Close(c, n))) = (next, after)
                     && n == name
-                    && !x.trim().contains('\n')
+                    && (name == "pre" || name == "textarea")
                 {
-                    line(&mut out, depth, &format!("{tag}{}{c}", x.trim()));
+                    line(&mut out, depth, &format!("{tag}{x}{c}"));
                     k += 3;
                     continue;
                 }
-                if let Some(Tok::Close(c, n)) = t.get(k + 1)
+                // <a>short text</a> and <a></a> stay on one line
+                if let (Some(Tok::Text(x)), Some(Tok::Close(c, n))) = (next, after)
+                    && n == name
+                    && !x.trim().contains('\n')
+                {
+                    let x = if pretty { x.trim().to_string() } else { collapse(x, html) };
+                    line(&mut out, depth, &format!("{tag}{x}{c}"));
+                    k += 3;
+                    continue;
+                }
+                if let Some(Tok::Close(c, n)) = next
                     && n == name
                 {
                     line(&mut out, depth, &format!("{tag}{c}"));
@@ -563,16 +634,17 @@ fn markup(b: &[u8], html: bool, pretty: bool) -> Result<Vec<u8>, String> {
                     continue;
                 }
                 line(&mut out, depth, tag);
-                depth += 1;
+                open.push(name);
             }
-            Tok::Close(c, _) => {
-                depth = depth.saturating_sub(1);
-                line(&mut out, depth, c);
+            Tok::Close(c, name) => {
+                if let Some(at) = open.iter().rposition(|o| o == name) {
+                    open.truncate(at);
+                }
+                line(&mut out, open.len(), c);
             }
-            Tok::Single(x) => line(&mut out, depth, x),
-            Tok::Text(x) if pretty => x.lines().map(str::trim).filter(|l| !l.is_empty()).for_each(|l| line(&mut out, depth, l)),
-            Tok::Text(x) => out.push_str(&x.split_whitespace().collect::<Vec<_>>().join(" ")),
-            Tok::Script(x) if pretty => x.lines().map(str::trim).filter(|l| !l.is_empty()).for_each(|l| line(&mut out, depth, l)),
+            Tok::Single(x) => line(&mut out, open.len(), x),
+            Tok::Text(x) | Tok::Script(x) if pretty => x.lines().map(str::trim).filter(|l| !l.is_empty()).for_each(|l| line(&mut out, open.len(), l)),
+            Tok::Text(x) => out.push_str(&collapse(x, html)),
             Tok::Script(x) => out.push_str(x), // collapsing JS/CSS whitespace could change its meaning
         }
         k += 1;
@@ -585,6 +657,7 @@ fn markup(b: &[u8], html: bool, pretty: bool) -> Result<Vec<u8>, String> {
 
 /// Splits CSV/TSV, honouring quotes. The delimiter is guessed from the first line.
 fn csv_rows(s: &str) -> Vec<Vec<String>> {
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s);
     let first = s.lines().next().unwrap_or("");
     let delim = [',', '\t', ';', '|'].into_iter().max_by_key(|d| first.matches(*d).count()).unwrap_or(',');
     let (mut rows, mut row, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
@@ -600,7 +673,10 @@ fn csv_rows(s: &str) -> Vec<Vec<String>> {
             '\r' if !quoted => {}
             '\n' if !quoted => {
                 row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
+                let row = std::mem::take(&mut row);
+                if row.len() > 1 || !row[0].is_empty() {
+                    rows.push(row);
+                }
             }
             c => cell.push(c),
         }
@@ -664,6 +740,33 @@ fn json_to_csv(b: &[u8]) -> Result<Vec<u8>, String> {
     ok(out)
 }
 
+/// Every document in a YAML stream (`---` separates them).
+fn yaml_docs<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<Vec<T>, String> {
+    let docs = serde_yaml::Deserializer::from_str(text(b)?).map(T::deserialize).collect::<Result<Vec<T>, _>>().map_err(|e| format!("invalid YAML: {e}"))?;
+    if docs.is_empty() { Err("no YAML here".into()) } else { Ok(docs) }
+}
+
+/// TOML values as JSON, dates and times as plain strings (serde would wrap them in a private
+/// `$__toml_private_datetime` object).
+fn toml_json(v: toml::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        toml::Value::String(s) => J::String(s),
+        toml::Value::Integer(i) => J::from(i),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f).map_or_else(|| J::String(f.to_string()), J::Number),
+        toml::Value::Boolean(b) => J::Bool(b),
+        toml::Value::Datetime(d) => J::String(d.to_string()),
+        toml::Value::Array(a) => J::Array(a.into_iter().map(toml_json).collect()),
+        toml::Value::Table(t) => J::Object(t.into_iter().map(|(k, v)| (k, toml_json(v))).collect()),
+    }
+}
+
+/// A tool's output with "\r\n" line ends, for a document that uses them.
+pub fn crlf(out: Vec<u8>) -> Vec<u8> {
+    let lf = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    lf.replace('\n', "\r\n").into_bytes()
+}
+
 fn sql_format(b: &[u8]) -> Result<Vec<u8>, String> {
     let opts = sqlformat::FormatOptions { indent: sqlformat::Indent::Spaces(4), uppercase: Some(true), lines_between_queries: 1, ..Default::default() };
     ok(sqlformat::format(text(b)?, &sqlformat::QueryParams::None, &opts) + "\n")
@@ -674,24 +777,30 @@ pub const FORMAT: &[(&str, &[(&str, Tool)])] = &[
         ("Pretty print", json_pretty),
         ("Minify", |b| json_layout(b, None)),
         ("Convert to YAML", |b| serde_yaml::to_string(&json_value(b)?).map(String::into_bytes).map_err(|e| e.to_string())),
-        ("Convert to TOML", |b| toml::to_string_pretty(&json_value(b)?).map(String::into_bytes).map_err(|e| format!("can't express as TOML: {e}"))),
+        ("Convert to TOML", |b| toml::to_string_pretty(&json_value(b)?).map(String::into_bytes).map_err(|e| {
+            if e.to_string().contains("unit") { "TOML has no null: remove or quote the null values".into() } else { format!("can't express as TOML: {e}") }
+        })),
         ("Convert to CSV", json_to_csv),
     ]),
     ("XML", &[("Pretty print", |b| markup(b, false, true)), ("Minify", |b| markup(b, false, false))]),
     ("HTML", &[("Pretty print", |b| markup(b, true, true)), ("Minify", |b| markup(b, true, false))]),
     ("YAML", &[
         ("Reformat (drops comments)", |b| {
-            let v: serde_yaml::Value = serde_yaml::from_str(text(b)?).map_err(|e| format!("invalid YAML: {e}"))?;
-            serde_yaml::to_string(&v).map(String::into_bytes).map_err(|e| e.to_string())
+            let docs = yaml_docs::<serde_yaml::Value>(b)?.iter().map(serde_yaml::to_string).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            ok(docs.join("---\n"))
         }),
-        ("Convert to JSON", |b| to_json(&serde_yaml::from_str(text(b)?).map_err(|e| format!("invalid YAML: {e}"))?)),
+        // Several documents (`---`) become a JSON array.
+        ("Convert to JSON", |b| {
+            let mut docs = yaml_docs::<serde_json::Value>(b)?;
+            to_json(&if docs.len() == 1 { docs.remove(0) } else { serde_json::Value::Array(docs) })
+        }),
     ]),
     ("TOML", &[
         ("Reformat (drops comments)", |b| {
             let v: toml::Table = toml::from_str(text(b)?).map_err(|e| format!("invalid TOML: {e}"))?;
             toml::to_string_pretty(&v).map(String::into_bytes).map_err(|e| e.to_string())
         }),
-        ("Convert to JSON", |b| to_json(&toml::from_str(text(b)?).map_err(|e| format!("invalid TOML: {e}"))?)),
+        ("Convert to JSON", |b| to_json(&toml_json(toml::from_str(text(b)?).map_err(|e| format!("invalid TOML: {e}"))?))),
     ]),
     ("SQL", &[("Format", sql_format)]),
     ("CSV / TSV", &[("Align as table", csv_table), ("Convert to JSON", csv_to_json)]),
@@ -797,6 +906,42 @@ mod tests {
         assert_eq!(run(csv_to_json, "a,b\n1,\"x,\"\"y\"\n"), "[\n    {\n        \"a\": \"1\",\n        \"b\": \"x,\\\"y\"\n    }\n]\n");
         assert_eq!(run(LINES[2].1, "b\r\na\r\nb\r\n"), "b\r\na\r\n");
     }
+
+    /// Each case here was a real bug found by running every formatter over awkward input.
+    #[test]
+    fn formatters() {
+        let f = |group: &str, tool: &str, input: &str| {
+            let t = FORMAT.iter().find(|g| g.0 == group).unwrap().1.iter().find(|x| x.0 == tool).unwrap().1;
+            t(input.as_bytes()).map(|o| String::from_utf8(o).unwrap())
+        };
+        // HTML minify keeps the spaces between words; pretty keeps <pre> exactly and unclosed
+        // <li> don't push everything after them right.
+        assert_eq!(f("HTML", "Minify", "<p>Hello <b>world</b> <i>again</i>\n   end</p>").unwrap(), "<p>Hello <b>world</b> <i>again</i> end</p>");
+        let h = f("HTML", "Pretty print", "<body><pre>  keep\n    this</pre><ul><li>one<li>two</ul><p>x</p></body>").unwrap();
+        assert_eq!(h, "<body>\n    <pre>  keep\n    this</pre>\n    <ul>\n        <li>\n            one\n        <li>\n            two\n    </ul>\n    <p>x</p>\n</body>\n");
+        // A stray close tag doesn't shift what follows.
+        assert_eq!(f("XML", "Pretty print", "<a></x><b>1</b></a>").unwrap(), "<a>\n    </x>\n    <b>1</b>\n</a>\n");
+        // A DOCTYPE's [...] holds declarations with '>' in them.
+        let x = f("XML", "Pretty print", "<!DOCTYPE n [<!ENTITY w \"W\">]><n>&w;</n>").unwrap();
+        assert_eq!(x, "<!DOCTYPE n [<!ENTITY w \"W\">]>\n<n>&w;</n>\n");
+        assert_eq!(f("XML", "Minify", "<r>\n  <a>  Hello   there  </a>\n  <b/>\n</r>\n").unwrap(), "<r><a>Hello there</a><b/></r>");
+        // Several YAML documents.
+        assert_eq!(f("YAML", "Reformat (drops comments)", "a: 1\n---\nb: [x]\n").unwrap(), "a: 1\n---\nb:\n- x\n");
+        assert_eq!(f("YAML", "Convert to JSON", "a: 1\n---\nb: 2\n").unwrap(), "[\n    {\n        \"a\": 1\n    },\n    {\n        \"b\": 2\n    }\n]\n");
+        // TOML dates are plain strings in JSON, and keys keep their order.
+        let t = f("TOML", "Convert to JSON", "title = \"t\"\ndob = 1979-05-27T07:32:00-08:00\n").unwrap();
+        assert_eq!(t, "{\n    \"title\": \"t\",\n    \"dob\": \"1979-05-27T07:32:00-08:00\"\n}\n");
+        // Converting a too-big integer is refused rather than silently rounded; numbers in
+        // strings don't count.
+        assert!(f("JSON", "Convert to YAML", "{\"n\":12345678901234567890123}").unwrap_err().contains("too big"));
+        assert_eq!(f("JSON", "Convert to YAML", "{\"s\":\"12345678901234567890123\",\"n\":-5,\"x\":1e30}").unwrap(), "s: '12345678901234567890123'\nn: -5\nx: 1e30\n");
+        assert!(f("JSON", "Convert to TOML", "{\"a\":null}").unwrap_err().contains("no null"));
+        // CSV: a BOM and blank lines don't make odd keys or empty rows.
+        assert_eq!(f("CSV / TSV", "Convert to JSON", "\u{feff}a,b\r\n1,2\r\n\r\n").unwrap(), "[\n    {\n        \"a\": \"1\",\n        \"b\": \"2\"\n    }\n]\n");
+        assert_eq!(f("CSV / TSV", "Align as table", "a,bb\n1,2\n\n").unwrap(), "| a | bb |\n|---|----|\n| 1 | 2  |\n");
+        // CRLF documents get CRLF back.
+        assert_eq!(crlf(b"a\nb\r\nc".to_vec()), b"a\r\nb\r\nc");
+    }
 }
 
 #[cfg(test)]
@@ -839,3 +984,4 @@ mod fuzz {
         }
     }
 }
+

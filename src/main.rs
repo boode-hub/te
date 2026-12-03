@@ -1290,7 +1290,15 @@ impl App {
 
     fn format_items(&mut self, ui: &mut egui::Ui) {
         for (lang, items) in tools::FORMAT {
-            ui.menu_button(*lang, |ui| self.tool_items(ui, items));
+            ui.menu_button(*lang, |ui| {
+                for (name, f) in *items {
+                    if ui.button(*name).clicked() {
+                        // Formatters write LF; a CRLF file keeps its own line ends.
+                        let crlf = self.ed().doc.crlf;
+                        self.ed().transform(name, |b| f(b).map(|o| if crlf { tools::crlf(o) } else { o }));
+                    }
+                }
+            });
         }
     }
 
