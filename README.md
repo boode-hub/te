@@ -53,6 +53,7 @@ That's it. Open a file with **File > Open**, by dropping it on the window, or wi
 | --- | --- |
 | `te.exe` | the whole editor, fonts and icon built in |
 | `te.cfg` | your settings and recent files, created on first run |
+| `session/` | the tabs you left open, and new tabs not saved yet |
 | `profiles/` | appearance profiles you save |
 | `fonts/` | drop your own `.ttf` / `.otf` here and they appear in the font list |
 
@@ -105,14 +106,15 @@ That's it. Open a file with **File > Open**, by dropping it on the window, or wi
 | Area | What you get |
 |---|---|
 | Huge files | Multi-gigabyte files open in a blink and scroll smoothly; 100 MB single-line files (minified JSON) open in 20 ms |
-| Editing | Typing, selection (double-click a word, triple-click a line), copy / cut / paste, undo and redo, word wrap (View > Word wrap, Alt+Z) or a sideways scrollbar for long lines, auto-indent, indent / unindent lines, move, duplicate and delete lines, matching-bracket and selected-word highlights, show whitespace, change case, sort, dedupe, trim and join lines, CRLF or LF, UTF-8, UTF-16 and ANSI files, reloads files other programs change |
-| Tabs and split view | Tabs, plus 2, 3 or 4 panes side by side or in a grid; drag the dividers to resize; drop a file onto the pane it should open in; right-click a tab to send it to a pane; double-click a tab to rename it (Save As offers that name); te reopens with the tabs you left open, unsaved new tabs included |
+| Editing | Typing, selection (double-click a word, triple-click a line, Ctrl+L), word-by-word moves and deletes, copy / cut / paste, undo and redo, auto-indent, indent / unindent and move lines, duplicate and delete lines, change case, sort, dedupe, trim and join lines |
+| Reading | Word wrap (View > Word wrap, Alt+Z) or a sideways scrollbar for long lines, matching-bracket highlight, every copy of the selected word highlighted, show whitespace (View > Show whitespace), line numbers, zoom |
+| Tabs and split view | Tabs (drag one to reorder), plus 2, 3 or 4 panes side by side or in a grid; drag the dividers to resize; drop a file onto the pane it should open in; right-click a tab to send it to a pane; double-click a tab to rename it (Save As offers that name); te reopens with the tabs you left open, unsaved new tabs included |
 | Search | Find bar with match case, whole word and regex; replace one or all with `$1` groups; search this file, all open tabs or a whole folder in the background; a quick search box in each split pane |
 | Encode and decode | Base64, Base64 URL-safe, Base32, hex, URL, HTML entities, `\uXXXX`, string escape and unescape, binary, ROT13, JWT |
 | Hashes | MD5, SHA-1, SHA-256, SHA-512, CRC32, copied to the clipboard |
 | Formatters | JSON (pretty, minify, to YAML / TOML / CSV, big numbers and key order kept), XML and HTML (pretty, minify, tolerant of broken markup), YAML, TOML, SQL, CSV / TSV (align as a table, to JSON) |
 | Split into parts | File > Split into parts: numbered files of at most N bytes, KB, MB or GB, cut after full lines, for upload limits |
-| Files | Open recent, open folder (side panel), reload, save as, save a copy, save all, drag and drop |
+| Files | Open recent, open folder (side panel), reload, save as, save a copy, save all, drag and drop; UTF-8, UTF-8 with BOM, UTF-16 and ANSI (Windows-1252) files are saved back the way they came (Edit > Encoding to change it); CRLF or LF; a file changed by another program reloads, or te asks first if you have edits |
 | Updates | Help > Check for updates: installs only releases signed with te's key, after checking the download's checksum and test-running the new version; the old one is kept until the new one has started |
 | Looks | Sharingan crimson and black by default; 8 presets; every colour mappable with the Windows colour picker; 24 built-in fonts from pixel and sci-fi to coding fonts, plus every installed font; saved profiles; Itachi's Mangekyou logo |
 
@@ -130,13 +132,16 @@ That's it. Open a file with **File > Open**, by dropping it on the window, or wi
 | `Ctrl+Shift+S` | Save as | | `Ctrl+Shift+F` | Search open tabs or folder |
 | `Ctrl+N` | New tab | | `Ctrl+G` | Go to line |
 | `Ctrl+W` | Close tab | | `Ctrl+\` | Split view |
-| `Ctrl+Tab` | Next tab | | `Ctrl+B` | Folder panel |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab | | `Ctrl+B` | Folder panel |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo | | `Ctrl+D` | Duplicate line |
-| `Ctrl++` / `Ctrl+-` | Bigger / smaller text | | `Ctrl+Shift+K` | Delete line |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Bigger / smaller / reset text | | `Ctrl+Shift+K` | Delete line |
 | `Ctrl+,` | Appearance | | `Esc` | Close a bar, or cancel a running search |
 | `Ctrl+←` / `Ctrl+→` | Previous / next word | | `Ctrl+L` | Select line |
 | `Ctrl+Backspace` / `Ctrl+Del` | Delete word | | `Alt+↑` / `Alt+↓` | Move line up / down |
 | `Ctrl+↑` / `Ctrl+↓` | Scroll a line | | `Tab` / `Shift+Tab` | Indent / unindent selected lines |
+| `Alt+Z` | Word wrap | | | |
+
+Double-click a word to select it, triple-click to select the line.
 
 Right-click the text for Cut, Copy, Paste and every tool.
 
@@ -151,7 +156,8 @@ Right-click the text for Cut, Copy, Paste and every tool.
 * **Files are mapped, not read.** Big files are memory-mapped and edits live in a
   piece table on top, so opening costs one pass to count lines (on every core) and
   nothing is copied into RAM. Files under 64 MB are read and released instead, so
-  te never locks them.
+  te never locks them. Those are also where UTF-16 and ANSI files are converted to
+  UTF-8 for editing and back on save.
 * **A sparse line index.** One newline count per 64 KiB chunk, plus a cached
   running total per edit, means finding any line touches at most 64 KiB, whatever
   the file size. A screen of text takes about a millisecond even after 20,000
@@ -180,7 +186,7 @@ target/release/te some.log
 <summary><b>Tests and benchmarks</b></summary>
 
 ```sh
-cargo test --release             # piece table, search, tools, editor, split, settings
+cargo test --release             # piece table, encodings, search, tools, editor, split, settings, UI
 TE_BENCH=big.log    cargo test --release bench        -- --ignored --nocapture
 TE_BENCH=big.log    cargo test --release memory       -- --ignored --nocapture
 TE_BENCH=big.log    cargo test --release split_speed  -- --ignored --nocapture
@@ -190,7 +196,9 @@ TE_FOLDER=D:\code   cargo test --release folder_load  -- --ignored --nocapture
 The tests check the piece table against a plain byte array through hundreds of
 random edits, regex scans across block edges, every encoder and decoder round trip,
 3000 rounds of random garbage through every tool, failed saves (missing folder,
-read-only file), background search and cancel, and that undo memory stays bounded.
+read-only file), background search and cancel, every encoding through a real file and
+back, the editing keys, noticing files changed on disk, and that undo memory stays
+bounded. A headless monkey test drives the real window with random input and sizes.
 
 </details>
 
