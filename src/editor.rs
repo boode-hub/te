@@ -1327,7 +1327,9 @@ impl Editor {
         let sel = self.selection();
         let cur_line = self.doc.line_of(self.cursor);
         let space = width(&ctx, font, b" ");
-        let pair = self.brackets();
+        // Bracket pairs only show for a plain cursor: a selection (a search hit, say) ending
+        // next to a bracket would otherwise light up that bracket and its far-away partner.
+        let pair = if sel.is_none() { self.brackets() } else { None };
         // A selected word (within one line) is highlighted wherever else it appears on screen.
         let word = sel.clone().filter(|r| r.len() <= 100).map(|r| self.doc.bytes(r)).filter(|w| w.iter().all(|&c| class(c) == 1));
         let mut widest = 0.0f32;
