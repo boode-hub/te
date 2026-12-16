@@ -16,7 +16,8 @@ Uninstall:  delete this folder
 
 Shortcuts:  Ctrl+O open, Ctrl+S save, Ctrl+F find, Ctrl+H replace, Ctrl+G go to line,
             Ctrl+Shift+F search open tabs or folder, Ctrl+\ split view, Ctrl+, appearance,
-            Alt+Z word wrap.
+            Alt+Z word wrap, Ctrl+L select line, Alt+Up/Down move line,
+            Tab/Shift+Tab indent selected lines, Ctrl+Left/Right word by word.
             Right-click the text for Copy, Paste and every tool.
 
 Command line:

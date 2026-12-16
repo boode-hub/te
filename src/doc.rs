@@ -74,6 +74,87 @@ pub struct Doc {
     /// lookups binary-search instead of walking every piece. Rebuilt lazily after an edit.
     starts: std::cell::OnceCell<Vec<(usize, usize)>>,
     pub crlf: bool,
+    /// How the file is stored on disk. The text itself is always held as UTF-8.
+    pub enc: Enc,
+}
+
+/// A file's text encoding. Only files read into memory (under READ_LIMIT) are converted; bigger
+/// ones are shown as UTF-8.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Enc {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    /// Windows-1252, what Windows calls "ANSI" on Western systems.
+    Ansi,
+}
+
+impl Enc {
+    pub const ALL: [Enc; 5] = [Enc::Utf8, Enc::Utf8Bom, Enc::Utf16Le, Enc::Utf16Be, Enc::Ansi];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Enc::Utf8 => "UTF-8",
+            Enc::Utf8Bom => "UTF-8 BOM",
+            Enc::Utf16Le => "UTF-16 LE",
+            Enc::Utf16Be => "UTF-16 BE",
+            Enc::Ansi => "ANSI",
+        }
+    }
+}
+
+/// Windows-1252 bytes 0x80..=0x9F. The five bytes it leaves undefined map to the same code
+/// point (as Windows does), so every byte survives a round trip.
+const CP1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', //
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+];
+
+/// File bytes to UTF-8 text plus the encoding they were in: a BOM decides, else text that isn't
+/// valid UTF-8 (and has no NUL bytes, so isn't binary) is taken as Windows-1252.
+pub fn decode(v: Vec<u8>) -> (Vec<u8>, Enc) {
+    let utf16 = |b: &[u8], le: bool| {
+        let units: Vec<u16> = b.chunks(2).map(|c| if c.len() < 2 { 0xFFFD } else if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units).into_bytes()
+    };
+    if v.starts_with(b"\xEF\xBB\xBF") {
+        (v[3..].to_vec(), Enc::Utf8Bom)
+    } else if v.starts_with(b"\xFF\xFE") {
+        (utf16(&v[2..], true), Enc::Utf16Le)
+    } else if v.starts_with(b"\xFE\xFF") {
+        (utf16(&v[2..], false), Enc::Utf16Be)
+    } else if std::str::from_utf8(&v).is_err() && !v.contains(&0) {
+        let s: String = v.iter().map(|&b| if (0x80..0xA0).contains(&b) { CP1252[b as usize - 0x80] } else { b as char }).collect();
+        (s.into_bytes(), Enc::Ansi)
+    } else {
+        (v, Enc::Utf8)
+    }
+}
+
+/// UTF-8 text to file bytes in `enc`. Fails, naming the character, if ANSI can't hold it.
+pub fn encode(text: &[u8], enc: Enc) -> Result<Vec<u8>, String> {
+    let s = String::from_utf8_lossy(text);
+    let utf16 = |le: bool| {
+        let mut out = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for u in s.encode_utf16() {
+            out.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        out
+    };
+    Ok(match enc {
+        Enc::Utf8 => text.to_vec(),
+        Enc::Utf8Bom => [b"\xEF\xBB\xBF", text].concat(),
+        Enc::Utf16Le => utf16(true),
+        Enc::Utf16Be => utf16(false),
+        Enc::Ansi => s
+            .chars()
+            .map(|c| match c as u32 {
+                0..0x80 | 0xA0..0x100 => Ok(c as u8),
+                _ => CP1252.iter().position(|&x| x == c).map(|i| 0x80 + i as u8).ok_or(format!("\"{c}\" can't be saved as ANSI; pick UTF-8 under Edit > Encoding")),
+            })
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 pub struct Loading {
@@ -114,10 +195,17 @@ pub fn load(path: &Path, done: &AtomicUsize) -> io::Result<Doc> {
     if len == 0 {
         return Ok(Doc::new());
     }
+    let mut enc = Enc::Utf8;
     let map = if len < READ_LIMIT {
         let mut v = Vec::with_capacity(len as usize);
         file.read_to_end(&mut v)?;
-        Orig::Mem(v)
+        let (text, e) = decode(v);
+        if text.is_empty() {
+            // Just a BOM: an empty document that keeps its encoding.
+            return Ok(Doc { enc: e, ..Doc::new() });
+        }
+        enc = e;
+        Orig::Mem(text)
     } else {
         // SAFETY: the mapping locks the file against truncation on Windows, so it can't shrink under us.
         Orig::Map(unsafe { Mmap::map(&file)? })
@@ -147,19 +235,21 @@ pub fn load(path: &Path, done: &AtomicUsize) -> io::Result<Doc> {
     for c in counts {
         index.push(index.last().unwrap() + c);
     }
-    Ok(Doc::from_map(map, index))
+    let mut doc = Doc::from_map(map, index);
+    doc.enc = enc;
+    Ok(doc)
 }
 
 impl Doc {
     pub fn new() -> Doc {
-        Doc { orig: None, index: Arc::new(vec![0]), add: Arc::default(), pieces: Vec::new(), len: 0, nl: 0, starts: Default::default(), crlf: cfg!(windows) }
+        Doc { orig: None, index: Arc::new(vec![0]), add: Arc::default(), pieces: Vec::new(), len: 0, nl: 0, starts: Default::default(), crlf: cfg!(windows), enc: Enc::Utf8 }
     }
 
     fn from_map(map: Orig, index: Vec<usize>) -> Doc {
         let crlf = memchr::memmem::find(&map[..map.len().min(CHUNK)], b"\r\n").is_some();
         let (len, nl) = (map.len(), *index.last().unwrap());
         let pieces = vec![Piece { src: Src::Orig, start: 0, len, nl, base: 0 }];
-        Doc { orig: Some(Arc::new(map)), index: Arc::new(index), add: Arc::default(), pieces, len, nl, starts: Default::default(), crlf }
+        Doc { orig: Some(Arc::new(map)), index: Arc::new(index), add: Arc::default(), pieces, len, nl, starts: Default::default(), crlf, enc: Enc::Utf8 }
     }
 
     fn orig(&self) -> &[u8] {
@@ -167,7 +257,6 @@ impl Doc {
     }
 
     /// True if the file is memory-mapped (and so locked against being replaced while open).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_mapped(&self) -> bool {
         matches!(self.orig.as_deref(), Some(Orig::Map(_)))
     }
@@ -484,6 +573,17 @@ impl Doc {
         None
     }
 
+    /// Writes the text in the document's own encoding (`write_to` writes plain UTF-8).
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if self.enc == Enc::Utf8 {
+            return self.write_to(path);
+        }
+        let out = encode(&self.bytes(0..self.len), self.enc).map_err(io::Error::other)?;
+        let mut f = File::create(path)?;
+        f.write_all(&out)?;
+        f.sync_all()
+    }
+
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
         let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
         for p in &self.pieces {
@@ -689,5 +789,32 @@ mod tests {
         println!("one-line: search miss over 100 MB {:?} ({miss:?})", t.elapsed());
         drop(o);
         let _ = std::fs::remove_file(&one);
+    }
+
+    #[test]
+    fn encodings() {
+        let text = "héllo €\r\nwörld";
+        for enc in Enc::ALL {
+            let bytes = encode(text.as_bytes(), enc).unwrap();
+            assert_eq!(decode(bytes.clone()), (text.as_bytes().to_vec(), enc), "{enc:?}");
+            // through a real file, as te opens it
+            let p = std::env::temp_dir().join(format!("te-enc-{}-{enc:?}.txt", std::process::id()));
+            std::fs::write(&p, &bytes).unwrap();
+            let d = load(&p, &AtomicUsize::new(0)).unwrap();
+            assert_eq!((d.bytes(0..d.len()), d.enc, d.line_count()), (text.as_bytes().to_vec(), enc, 2));
+            d.save_to(&p).unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), bytes);
+            let _ = std::fs::remove_file(&p);
+        }
+        assert_eq!(decode(vec![0x93, b'q', 0x94, 0x81]).0, "“q”\u{81}".as_bytes());
+        assert!(encode("日本".as_bytes(), Enc::Ansi).unwrap_err().contains('日'));
+        // binary (has NULs) stays as it is; a BOM-only file is an empty document
+        assert_eq!(decode(vec![0xFF, 0xFE, b'a', 0]), (b"a".to_vec(), Enc::Utf16Le));
+        assert_eq!(decode(vec![0x80, 0, 1]), (vec![0x80, 0, 1], Enc::Utf8));
+        let p = std::env::temp_dir().join(format!("te-enc-{}-bom.txt", std::process::id()));
+        std::fs::write(&p, b"\xFF\xFE").unwrap();
+        let d = load(&p, &AtomicUsize::new(0)).unwrap();
+        assert_eq!((d.len(), d.enc), (0, Enc::Utf16Le));
+        let _ = std::fs::remove_file(&p);
     }
 }

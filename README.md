@@ -105,7 +105,7 @@ That's it. Open a file with **File > Open**, by dropping it on the window, or wi
 | Area | What you get |
 |---|---|
 | Huge files | Multi-gigabyte files open in a blink and scroll smoothly; 100 MB single-line files (minified JSON) open in 20 ms |
-| Editing | Typing, selection, copy / cut / paste, undo and redo, word wrap (View > Word wrap, Alt+Z) or a sideways scrollbar for long lines, duplicate and delete line, change case, sort, dedupe, trim and join lines, CRLF or LF |
+| Editing | Typing, selection (double-click a word, triple-click a line), copy / cut / paste, undo and redo, word wrap (View > Word wrap, Alt+Z) or a sideways scrollbar for long lines, auto-indent, indent / unindent lines, move, duplicate and delete lines, matching-bracket and selected-word highlights, show whitespace, change case, sort, dedupe, trim and join lines, CRLF or LF, UTF-8, UTF-16 and ANSI files, reloads files other programs change |
 | Tabs and split view | Tabs, plus 2, 3 or 4 panes side by side or in a grid; drag the dividers to resize; drop a file onto the pane it should open in; right-click a tab to send it to a pane; double-click a tab to rename it (Save As offers that name); te reopens with the tabs you left open, unsaved new tabs included |
 | Search | Find bar with match case, whole word and regex; replace one or all with `$1` groups; search this file, all open tabs or a whole folder in the background; a quick search box in each split pane |
 | Encode and decode | Base64, Base64 URL-safe, Base32, hex, URL, HTML entities, `\uXXXX`, string escape and unescape, binary, ROT13, JWT |
@@ -134,6 +134,9 @@ That's it. Open a file with **File > Open**, by dropping it on the window, or wi
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo | | `Ctrl+D` | Duplicate line |
 | `Ctrl++` / `Ctrl+-` | Bigger / smaller text | | `Ctrl+Shift+K` | Delete line |
 | `Ctrl+,` | Appearance | | `Esc` | Close a bar, or cancel a running search |
+| `Ctrl+←` / `Ctrl+→` | Previous / next word | | `Ctrl+L` | Select line |
+| `Ctrl+Backspace` / `Ctrl+Del` | Delete word | | `Alt+↑` / `Alt+↓` | Move line up / down |
+| `Ctrl+↑` / `Ctrl+↓` | Scroll a line | | `Tab` / `Shift+Tab` | Indent / unindent selected lines |
 
 Right-click the text for Cut, Copy, Paste and every tool.
 

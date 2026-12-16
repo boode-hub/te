@@ -70,6 +70,7 @@ struct Settings {
     gutter: bool,
     spacing: f32,
     wrap: bool,
+    whitespace: bool,
     recent: Vec<String>,
     custom: [u32; 16],
 }
@@ -89,6 +90,7 @@ impl Settings {
             gutter: true,
             spacing: 1.25,
             wrap: false,
+            whitespace: false,
             recent: Vec::new(),
             custom: [0xFFFFFF; 16],
         }
@@ -114,6 +116,7 @@ impl Settings {
                 "size" => self.size = in_range(v, 6.0, 96.0).unwrap_or(self.size),
                 "gutter" => self.gutter = v == "1",
                 "wrap" => self.wrap = v == "1",
+                "whitespace" => self.whitespace = v == "1",
                 "spacing" => self.spacing = in_range(v, 1.0, 2.5).unwrap_or(self.spacing),
                 "recent" if recent.len() < RECENT_MAX => recent.push(v.to_string()),
                 "custom" => {
@@ -144,8 +147,8 @@ impl Settings {
     /// Everything a profile holds: font, sizes and every colour (not the recent-files list).
     fn style(&self) -> String {
         let mut out = format!(
-            "font={}\nfont_path={}\nsize={}\ngutter={}\nspacing={}\nwrap={}\n",
-            self.font, self.font_path, self.size, self.gutter as u8, self.spacing, self.wrap as u8
+            "font={}\nfont_path={}\nsize={}\ngutter={}\nspacing={}\nwrap={}\nwhitespace={}\n",
+            self.font, self.font_path, self.size, self.gutter as u8, self.spacing, self.wrap as u8, self.whitespace as u8
         );
         let mut t = self.t;
         for (_, key, c) in t.slots() {
@@ -500,6 +503,7 @@ struct App {
     /// Last frame's pane rectangles, to find which pane a file was dropped on.
     pane_rects: Vec<Rect>,
     look_tab: usize,
+    disk_checked: std::time::Instant,
     /// Each split pane's own quick search text, and the regex last built from it.
     pane_find: Vec<String>,
     pane_re: Vec<(String, Option<regex::bytes::Regex>)>,
@@ -587,6 +591,7 @@ impl App {
             visuals_for: None,
             pane_rects: Vec::new(),
             look_tab: 0,
+            disk_checked: std::time::Instant::now(),
             pane_find: Vec::new(),
             pane_re: Vec::new(),
             profiles: None,
@@ -640,6 +645,23 @@ impl App {
         } else {
             self.tabs.push(Editor::open(id, p));
             self.show_tab(self.tabs.len() - 1);
+        }
+    }
+
+    /// Moves tab `from` to position `to`; panes keep showing the same tabs.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        for p in &mut self.panes {
+            *p = match *p {
+                x if x == from => to,
+                x if from < to && x > from && x <= to => x - 1,
+                x if to < from && x >= to && x < from => x + 1,
+                x => x,
+            };
         }
     }
 
@@ -909,7 +931,7 @@ impl App {
         if !cfg!(test) {
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(5));
-                std::process::exit(0);
+                quit_now();
             });
         }
     }
@@ -1176,6 +1198,21 @@ impl App {
                 if item(ui, "Delete line", "Ctrl+Shift+K") {
                     self.ed().delete_line();
                 }
+                if item(ui, "Select line", "Ctrl+L") {
+                    self.ed().select_line();
+                }
+                if item(ui, "Move line up", "Alt+Up") {
+                    self.ed().move_lines(true);
+                }
+                if item(ui, "Move line down", "Alt+Down") {
+                    self.ed().move_lines(false);
+                }
+                if item(ui, "Indent", "Tab") {
+                    self.ed().indent(true);
+                }
+                if item(ui, "Unindent", "Shift+Tab") {
+                    self.ed().indent(false);
+                }
                 ui.separator();
                 ui.menu_button("Change case", |ui| self.tool_items(ui, tools::CASE));
                 ui.menu_button("Lines", |ui| self.tool_items(ui, tools::LINES));
@@ -1186,6 +1223,16 @@ impl App {
                     }
                     if ui.radio(!crlf, "Unix (LF)").clicked() {
                         self.ed().set_line_endings(false);
+                    }
+                });
+                ui.menu_button("Encoding", |ui| {
+                    ui.weak("Used when the file is saved");
+                    for enc in doc::Enc::ALL {
+                        let e = self.ed();
+                        if ui.radio(e.doc.enc == enc, enc.name()).clicked() && e.doc.enc != enc {
+                            e.doc.enc = enc;
+                            e.modified = true;
+                        }
                     }
                 });
             });
@@ -1242,6 +1289,7 @@ impl App {
                 ui.checkbox(&mut self.results_open, "Search results");
                 ui.checkbox(&mut self.s.gutter, "Line numbers");
                 ui.add(egui::Checkbox::new(&mut self.s.wrap, "Word wrap        Alt+Z"));
+                ui.checkbox(&mut self.s.whitespace, "Show whitespace");
                 ui.separator();
                 if item(ui, "Zoom in", "Ctrl+=") {
                     self.s.size = (self.s.size + 1.0).min(96.0);
@@ -1380,7 +1428,7 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let (fg, cur) = (self.s.t.fg, self.cur());
-        let (mut show, mut close, mut add, mut to_pane, mut rename, mut renamed) = (None, None, false, None, None, false);
+        let (mut show, mut close, mut add, mut to_pane, mut rename, mut renamed, mut moved) = (None, None, false, None, None, false, None);
         egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1404,7 +1452,20 @@ impl App {
                     let on_screen = self.panes.contains(&i);
                     let label = format!("{}{}", t.name(), if t.modified { " •" } else { "" });
                     let color = if i == cur { fg } else if on_screen { fg.gamma_multiply(0.75) } else { fg.gamma_multiply(0.5) };
-                    let r = ui.selectable_label(i == cur, RichText::new(label).color(color).size(13.0));
+                    let r = ui.selectable_label(i == cur, RichText::new(label).color(color).size(13.0)).interact(Sense::click_and_drag());
+                    // Drag a tab onto another to move it there.
+                    if r.dragged() {
+                        r.dnd_set_drag_payload(i);
+                    }
+                    if let Some(from) = r.dnd_hover_payload::<usize>()
+                        && *from != i
+                    {
+                        let x = if *from > i { r.rect.left() - 2.0 } else { r.rect.right() + 2.0 };
+                        ui.painter().vline(x, r.rect.y_range(), (2.0, fg));
+                    }
+                    if let Some(from) = r.dnd_release_payload::<usize>() {
+                        moved = Some((*from, i));
+                    }
                     let where_ = t.file().map_or("not saved yet".into(), |p| p.display().to_string());
                     let r = r.on_hover_text(format!("{where_}\nDouble-click to rename"));
                     if r.clicked() {
@@ -1443,6 +1504,9 @@ impl App {
         if let Some(i) = show {
             self.show_tab(i);
         }
+        if let Some((from, to)) = moved {
+            self.move_tab(from, to);
+        }
         if renamed && let Some((id, text, _)) = self.renaming.take()
             && let Some(e) = self.tabs.iter_mut().find(|e| e.id == id)
         {
@@ -1467,6 +1531,20 @@ impl App {
         if add {
             self.new_tab();
         }
+    }
+
+    /// Another program changed the file of a tab with unsaved edits.
+    fn disk_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let e = &self.tabs[self.cur()];
+            ui.label(format!("{} was changed by another program.", e.name()));
+            if ui.button(if e.modified { "Reload (lose my edits)" } else { "Reload" }).clicked() {
+                self.ed().reload();
+            }
+            if ui.button("Ignore").on_hover_text("Stop watching this file until it's opened again. Saving overwrites the other program's changes.").clicked() {
+                self.ed().ignore_disk();
+            }
+        });
     }
 
     fn find_bar(&mut self, ui: &mut egui::Ui) {
@@ -1880,7 +1958,7 @@ impl App {
                 self.pane_re[p] = (self.pane_find[p].clone(), Query { text: self.pane_find[p].clone(), ..Default::default() }.build().ok());
             }
             let pane_re = self.pane_re[p].1.clone();
-            let view = View { font: font.clone(), theme, gutter: self.s.gutter, spacing: self.s.spacing, wrap: self.s.wrap, highlight: pane_re.as_ref().or(hl.as_ref()) };
+            let view = View { font: font.clone(), theme, gutter: self.s.gutter, spacing: self.s.spacing, wrap: self.s.wrap, highlight: pane_re.as_ref().or(hl.as_ref()), whitespace: self.s.whitespace };
             let ed = &mut self.tabs[tab];
             let vs = self.views.entry((p, ed.id)).or_insert(PaneView { top: ed.top, scroll_x: ed.scroll_x });
             let resp = ed.draw(&mut child, &view, p == self.active, vs);
@@ -2014,10 +2092,11 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (line, col) = e.line_col();
                 ui.label(dim(format!(
-                    "Ln {line}, Col {col}   ·   {} lines   ·   {}   ·   {}   ·   {} tabs",
+                    "Ln {line}, Col {col}   ·   {} lines   ·   {}   ·   {}   ·   {}   ·   {} tabs",
                     e.doc.line_count(),
                     human_size(e.doc.len()),
                     if e.doc.crlf { "CRLF" } else { "LF" },
+                    e.doc.enc.name(),
                     self.tabs.len()
                 )));
             });
@@ -2248,7 +2327,7 @@ impl eframe::App for App {
     /// and the session are already written, so leave now.
     fn on_exit(&mut self) {
         self.stop_search();
-        std::process::exit(0);
+        quit_now();
     }
 }
 
@@ -2263,11 +2342,22 @@ impl App {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_visuals(&ctx);
+        // Every 2 s, look for files other programs changed (te repaints to check while idle).
+        let check_disk = self.disk_checked.elapsed() >= std::time::Duration::from_secs(2);
+        if check_disk {
+            self.disk_checked = std::time::Instant::now();
+        }
+        if self.tabs.iter().any(|t| t.path.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
         for i in 0..self.tabs.len() {
             if let Some(p) = self.tabs[i].poll() {
                 self.add_recent(&p);
             }
             self.tabs[i].poll_find();
+            if check_disk {
+                self.tabs[i].check_disk();
+            }
             if let Some(m) = self.tabs[i].msg.take() {
                 self.status = m;
             }
@@ -2315,6 +2405,9 @@ impl App {
         egui::Panel::top("tabs").frame(bar(8)).show(ui, |ui| self.tab_bar(ui));
         if self.find_open {
             egui::Panel::top("find").frame(bar(10)).show(ui, |ui| self.find_bar(ui));
+        }
+        if self.tabs[self.cur()].disk_changed {
+            egui::Panel::top("disk").frame(bar(10)).show(ui, |ui| self.disk_bar(ui));
         }
         egui::Panel::bottom("status").exact_size(24.0).frame(bar(12)).show(ui, |ui| self.status_bar(ui));
         if self.results_open {
@@ -2471,6 +2564,20 @@ fn command_line() -> Option<i32> {
     }
 }
 
+/// Ends te at once. `std::process::exit` runs Windows' exit cleanup, which can deadlock in the
+/// graphics driver and leave a windowless te running (holding the session); terminating skips it.
+/// Only for after settings and the session are written: nothing else is flushed.
+fn quit_now() -> ! {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+    }
+    // SAFETY: plain Win32 calls on our own process.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::exit(0) // not reached
+}
+
 /// te is a window program, so it has no console of its own; borrow the one it was started from,
 /// if any, so command-line modes can be read.
 fn attach_console() {
@@ -2555,6 +2662,23 @@ mod tests {
 
     /// Closing te and starting it again brings back the same tabs: files, new tabs' unsaved text,
     /// names given to tabs, cursors and the split layout.
+    #[test]
+    fn dragging_a_tab_keeps_panes_on_their_tabs() {
+        let ctx = egui::Context::default();
+        let mut a = App::with_ctx(&ctx);
+        for _ in 0..3 {
+            a.new_tab();
+        }
+        let ids: Vec<u64> = a.tabs.iter().map(|t| t.id).collect();
+        a.panes = vec![0, 2, 3];
+        a.move_tab(0, 2);
+        assert_eq!(a.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [ids[1], ids[2], ids[0], ids[3]]);
+        assert_eq!(a.panes, [2, 1, 3]);
+        a.move_tab(3, 0);
+        assert_eq!(a.tabs[0].id, ids[3]);
+        assert_eq!(a.panes.iter().map(|&p| a.tabs[p].id).collect::<Vec<_>>(), [ids[0], ids[2], ids[3]]);
+    }
+
     #[test]
     fn session_round_trip() {
         let dir = std::env::temp_dir().join(format!("te-session-test-{}", std::process::id()));

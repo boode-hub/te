@@ -77,6 +77,8 @@ pub struct View<'a> {
     /// Wrap long lines at the pane's width instead of scrolling sideways.
     pub wrap: bool,
     pub highlight: Option<&'a Regex>,
+    /// Mark spaces, tabs and line ends.
+    pub whitespace: bool,
 }
 
 /// Where one pane is scrolled to. Each pane keeps its own per tab, so two panes on the same file
@@ -123,6 +125,28 @@ pub struct Editor {
     pub msg: Option<String>,
     /// A find-next running in the background: its result (None = cancelled) and its cancel flag.
     finding: Option<Finding>,
+    /// The file's modified time and size when last loaded, to notice other programs changing it.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    /// Another program changed the file while this tab has unsaved edits: ask what to do.
+    pub disk_changed: bool,
+    /// Encoding to keep after a save reloads the file (ASCII-only ANSI text reads back as UTF-8).
+    keep_enc: Option<doc::Enc>,
+    /// The bracket pair at the cursor, and the (cursor, edits) it was found for.
+    pair: Option<(usize, usize)>,
+    pair_for: Option<(usize, u64)>,
+}
+
+/// 0 = space or tab, 1 = word (letters, digits, _ and anything non-ASCII), 2 = other.
+fn class(c: u8) -> u8 {
+    match c {
+        b' ' | b'\t' => 0,
+        b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | 0x80.. => 1,
+        _ => 2,
+    }
+}
+
+fn stamp(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 /// Tabs aren't handled by egui's layout, so draw each as 4 spaces.
@@ -243,6 +267,11 @@ impl Editor {
             wrap_w: f32::INFINITY,
             msg: None,
             finding: None,
+            stamp: None,
+            disk_changed: false,
+            keep_enc: None,
+            pair: None,
+            pair_for: None,
         }
     }
 
@@ -299,6 +328,7 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.modified = false;
+        self.pair_for = None;
         self.restore = restore;
         self.loading = Some(doc::open(path));
     }
@@ -313,6 +343,13 @@ impl Editor {
         match l.join() {
             Ok(doc) => {
                 self.doc = doc;
+                if let Some(e) = self.keep_enc.take()
+                    && self.doc.enc == doc::Enc::Utf8
+                {
+                    self.doc.enc = e;
+                }
+                self.stamp = stamp(&path);
+                self.disk_changed = false;
                 self.path = Some(path.clone());
                 let (sel, top) = self.restore.take().unwrap_or((0..0, 0.0));
                 let len = self.doc.len();
@@ -328,6 +365,29 @@ impl Editor {
                 None
             }
         }
+    }
+
+    /// Notices another program changing the file. Unedited tabs of files read into memory just
+    /// reload; otherwise `disk_changed` asks. Says so once per change.
+    pub fn check_disk(&mut self) {
+        let Some(p) = self.path.clone().filter(|_| self.loading.is_none() && self.stamp.is_some()) else { return };
+        let now = stamp(&p);
+        if now.is_none() || now == self.stamp {
+            return; // deleted or unreadable: nothing to reload from
+        }
+        self.stamp = now;
+        if !self.modified && !self.doc.is_mapped() {
+            self.reload();
+            self.msg = Some(format!("{} was changed by another program; reloaded", self.name()));
+        } else {
+            self.disk_changed = true;
+        }
+    }
+
+    /// Stops watching the file for changes until it's loaded again.
+    pub fn ignore_disk(&mut self) {
+        self.disk_changed = false;
+        self.stamp = None;
     }
 
     pub fn reload(&mut self) {
@@ -384,13 +444,14 @@ impl Editor {
         let mut tmp = path.clone().into_os_string();
         tmp.push(".te-tmp");
         let tmp = PathBuf::from(tmp);
-        if let Err(e) = self.doc.write_to(&tmp) {
+        if let Err(e) = self.doc.save_to(&tmp) {
             let _ = std::fs::remove_file(&tmp);
             self.msg = Some(format!("Save failed: {e}"));
             return false;
         }
         // A background find holds a snapshot that may map this file; it must let go before the swap.
         self.cancel_find(true);
+        self.keep_enc = Some(self.doc.enc);
         let restore = Some((self.anchor.unwrap_or(self.cursor)..self.cursor, self.top));
         self.doc = Doc::new(); // release the mapping so Windows lets us replace the file
         match std::fs::rename(&tmp, &path) {
@@ -417,7 +478,7 @@ impl Editor {
             return;
         }
         if let Some(p) = self.save_dialog() {
-            self.msg = Some(match self.doc.write_to(&p) {
+            self.msg = Some(match self.doc.save_to(&p) {
                 Ok(()) => format!("Copy saved to {}", p.display()),
                 Err(e) => format!("Save failed: {e}"),
             });
@@ -592,6 +653,194 @@ impl Editor {
             0..self.doc.len()
         };
         self.delete(r);
+    }
+
+    /// Line `n` from its start to the start of the next line (or the end of the document).
+    fn whole_line(&self, n: usize) -> Range<usize> {
+        let d = &self.doc;
+        d.line_start(n)..if n + 1 < d.line_count() { d.line_start(n + 1) } else { d.len() }
+    }
+
+    /// Ctrl+L: selects the cursor's line; again, adds the next line too.
+    pub fn select_line(&mut self) {
+        let d = &self.doc;
+        let at_start = |p: usize| d.line_start(d.line_of(p)) == p;
+        let r = match self.selection() {
+            Some(r) if self.cursor == r.end && at_start(r.start) && at_start(r.end) && r.end < d.len() => r.start..self.whole_line(d.line_of(r.end)).end,
+            _ => self.whole_line(d.line_of(self.cursor)),
+        };
+        (self.anchor, self.cursor) = (Some(r.start), r.end);
+        self.typing = false;
+        self.follow = true;
+    }
+
+    /// The word (or run of spaces, or of punctuation) at `pos`, for double-click.
+    pub fn word_at(&self, pos: usize) -> Range<usize> {
+        let (s, b) = self.line_bytes(self.doc.line_of(pos));
+        let i = pos - s;
+        if b.is_empty() || i > b.len() {
+            return pos..pos;
+        }
+        // Just after a word (clicked on its right half or the line end) counts as on it.
+        let c = if i > 0 && class(b[i - 1]) == 1 && b.get(i).is_none_or(|&x| class(x) != 1) { 1 } else { class(b[i.min(b.len() - 1)]) };
+        let (mut a, mut z) = (i, i);
+        while a > 0 && class(b[a - 1]) == c {
+            a -= 1;
+        }
+        while z < b.len() && class(b[z]) == c {
+            z += 1;
+        }
+        s + a..s + z
+    }
+
+    /// Where Ctrl+Right (start of the next word) or Ctrl+Left (start of this or the previous
+    /// word) goes from the cursor, crossing to the next or previous line at a line's end or start.
+    fn word_step(&self, forward: bool) -> usize {
+        let d = &self.doc;
+        let (s, b) = self.line_bytes(d.line_of(self.cursor));
+        let mut i = self.cursor - s;
+        if i > b.len() || (forward && i == b.len()) || (!forward && i == 0) {
+            return if forward { d.next_char(self.cursor) } else { d.prev_char(self.cursor) };
+        }
+        if forward {
+            let c = class(b[i]);
+            while c != 0 && i < b.len() && class(b[i]) == c {
+                i += 1;
+            }
+            while i < b.len() && class(b[i]) == 0 {
+                i += 1;
+            }
+        } else {
+            while i > 0 && class(b[i - 1]) == 0 {
+                i -= 1;
+            }
+            if i > 0 {
+                let c = class(b[i - 1]);
+                while i > 0 && class(b[i - 1]) == c {
+                    i -= 1;
+                }
+            }
+        }
+        s + i
+    }
+
+    /// First and last line the selection touches (one ending right at a line start leaves that
+    /// line out), or the cursor's line.
+    fn sel_lines(&self) -> (usize, usize) {
+        let d = &self.doc;
+        let r = self.selection().unwrap_or(self.cursor..self.cursor);
+        let (a, z) = (d.line_of(r.start), d.line_of(r.end));
+        (a, if z > a && d.line_start(z) == r.end { z - 1 } else { z })
+    }
+
+    /// Replaces `r` with `text` as one undo step, without touching cursor or selection.
+    fn splice(&mut self, r: Range<usize>, text: &[u8]) {
+        self.begin_edit(false);
+        self.doc.delete(r.clone());
+        self.doc.insert(r.start, text);
+    }
+
+    /// Tab / Shift+Tab on the selected lines: adds a tab to each non-empty line, or takes one
+    /// tab (or up to 4 spaces) off each.
+    pub fn indent(&mut self, add: bool) {
+        if self.loading.is_some() {
+            return;
+        }
+        let (a, z) = self.sel_lines();
+        let r = self.doc.line_start(a)..self.doc.line_end(z);
+        if r.len() > TRANSFORM_LIMIT {
+            self.msg = Some("Indent: that's over 256 MB; select a smaller part".into());
+            return;
+        }
+        let old = self.doc.bytes(r.clone());
+        let mut out = Vec::with_capacity(old.len() + 64);
+        for (k, line) in old.split(|&c| c == b'\n').enumerate() {
+            if k > 0 {
+                out.push(b'\n');
+            }
+            let skip = if add {
+                if !line.is_empty() && line != b"\r" {
+                    out.push(b'\t');
+                }
+                0
+            } else if line.first() == Some(&b'\t') {
+                1
+            } else {
+                line.iter().take(4).take_while(|&&c| c == b' ').count()
+            };
+            out.extend_from_slice(&line[skip..]);
+        }
+        if out == old {
+            return;
+        }
+        let first_delta = out.iter().position(|&c| c == b'\n').unwrap_or(out.len()) as isize - old.iter().position(|&c| c == b'\n').unwrap_or(old.len()) as isize;
+        let had_sel = self.selection().is_some();
+        self.splice(r.clone(), &out);
+        if had_sel {
+            (self.anchor, self.cursor) = (Some(r.start), r.start + out.len());
+        } else {
+            self.cursor = (self.cursor as isize + first_delta).max(r.start as isize) as usize;
+        }
+    }
+
+    /// Alt+Up / Alt+Down: moves the selected lines (or the cursor's line) past the line above
+    /// or below, keeping them selected.
+    pub fn move_lines(&mut self, up: bool) {
+        let (a, z) = self.sel_lines();
+        if self.loading.is_some() || (up && a == 0) || (!up && z + 1 >= self.doc.line_count()) {
+            return;
+        }
+        let d = &self.doc;
+        let r = d.line_start(if up { a - 1 } else { a })..d.line_end(if up { z } else { z + 1 });
+        if r.len() > TRANSFORM_LIMIT {
+            self.msg = Some("Move lines: that's over 256 MB".into());
+            return;
+        }
+        let text = d.bytes(r.clone());
+        let eol: &[u8] = if text.split(|&c| c == b'\n').next().is_some_and(|l| l.ends_with(b"\r")) { b"\r\n" } else { b"\n" };
+        let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+        let other = if up { lines.remove(0) } else { lines.pop().unwrap() };
+        let shift = (other.len() + eol.len()) as isize * if up { -1 } else { 1 };
+        if up { lines.push(other) } else { lines.insert(0, other) }
+        let out = lines.join(eol);
+        let (c, an) = (self.cursor, self.anchor);
+        self.splice(r, &out);
+        let len = self.doc.len();
+        let at = |p: usize| ((p as isize + shift).max(0) as usize).min(len);
+        (self.cursor, self.anchor) = (at(c), an.map(at));
+    }
+
+    /// The bracket at (or else just before) the cursor and its partner, if one is within 1 MB.
+    fn bracket_pair(&self) -> Option<(usize, usize)> {
+        let d = &self.doc;
+        let at = |p: usize| d.bytes(p..(p + 1).min(d.len())).first().copied();
+        let (pos, c) = [Some(self.cursor), self.cursor.checked_sub(1)].into_iter().flatten().find_map(|p| at(p).filter(|c| b"()[]{}".contains(c)).map(|c| (p, c)))?;
+        let (other, fwd) = match c {
+            b'(' => (b')', true),
+            b'[' => (b']', true),
+            b'{' => (b'}', true),
+            b')' => (b'(', false),
+            b']' => (b'[', false),
+            _ => (b'{', false),
+        };
+        const REACH: usize = 1 << 20;
+        let r = if fwd { pos..(pos + REACH).min(d.len()) } else { pos.saturating_sub(REACH)..pos + 1 };
+        let b = d.bytes(r.clone());
+        let mut depth = 0;
+        let mut visit = |i: usize| {
+            depth += (b[i] == c) as i32 - (b[i] == other) as i32;
+            (depth == 0).then_some((pos, r.start + i))
+        };
+        if fwd { (0..b.len()).find_map(&mut visit) } else { (0..b.len()).rev().find_map(&mut visit) }
+    }
+
+    /// `bracket_pair`, worked out again only when the cursor moved or the text changed.
+    fn brackets(&mut self) -> Option<(usize, usize)> {
+        if self.pair_for != Some((self.cursor, self.edits)) {
+            self.pair = self.bracket_pair();
+            self.pair_for = Some((self.cursor, self.edits));
+        }
+        self.pair
     }
 
     /// Runs `f` over the selection (or the whole document) and puts the result in its place,
@@ -825,6 +1074,24 @@ impl Editor {
         let vertical = |rows: isize| (line as isize + rows).clamp(0, d.line_count() as isize - 1) as usize;
         let page = self.rows.saturating_sub(1).max(1) as isize;
         match key {
+            Key::ArrowUp | Key::ArrowDown if m.alt => {
+                self.move_lines(key == Key::ArrowUp);
+                return;
+            }
+            // Ctrl+Up/Down scroll by a line and leave the cursor where it is.
+            Key::ArrowUp | Key::ArrowDown if m.command => {
+                self.pending_top = Some((self.top + if key == Key::ArrowUp { -1.0 } else { 1.0 }).max(0.0));
+                return;
+            }
+            Key::ArrowLeft | Key::ArrowRight if m.command => self.move_to(self.word_step(key == Key::ArrowRight), m.shift),
+            Key::Backspace | Key::Delete if m.command => match self.selection() {
+                Some(r) => self.delete(r),
+                None if key == Key::Backspace => self.delete(self.word_step(false)..self.cursor),
+                None => self.delete(self.cursor..self.word_step(true)),
+            },
+            Key::L if m.command => self.select_line(),
+            Key::Tab if m.shift => self.indent(false),
+            Key::Tab if self.sel_lines().0 != self.sel_lines().1 => self.indent(true),
             Key::ArrowLeft => self.move_to(d.prev_char(self.cursor), m.shift),
             Key::ArrowRight => self.move_to(d.next_char(self.cursor), m.shift),
             Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown => {
@@ -855,7 +1122,14 @@ impl Editor {
             }
             Key::Home => self.move_to(if m.command { 0 } else { d.line_start(line) }, m.shift),
             Key::End => self.move_to(if m.command { d.len() } else { d.line_end(line) }, m.shift),
-            Key::Enter => self.insert(if d.crlf { b"\r\n" } else { b"\n" }, false),
+            // A new line starts with the same indentation as the one it was split from.
+            Key::Enter => {
+                let from = self.selection().map_or(self.cursor, |r| r.start);
+                let ls = d.line_start(d.line_of(from));
+                let mut t = if d.crlf { b"\r\n".to_vec() } else { b"\n".to_vec() };
+                t.extend(d.bytes(ls..from.min(ls + MAX_LINE)).into_iter().take_while(|&c| c == b' ' || c == b'\t'));
+                self.insert(&t, false);
+            }
             Key::Tab => self.insert(b"\t", true),
             Key::Backspace => match self.selection() {
                 Some(r) => self.delete(r),
@@ -985,6 +1259,14 @@ impl Editor {
                 ctx.request_repaint();
             }
         }
+        // Double-click selects a word, triple-click the whole line.
+        if resp.triple_clicked() {
+            let r = self.whole_line(self.doc.line_of(self.cursor));
+            (self.anchor, self.cursor) = (Some(r.start), r.end);
+        } else if resp.double_clicked() {
+            let r = self.word_at(self.cursor);
+            (self.anchor, self.cursor) = (Some(r.start), r.end);
+        }
 
         // Keep the cursor on screen after keyboard moves (in the pane being typed in)
         if active && std::mem::take(&mut self.follow) {
@@ -1045,6 +1327,9 @@ impl Editor {
         let sel = self.selection();
         let cur_line = self.doc.line_of(self.cursor);
         let space = width(&ctx, font, b" ");
+        let pair = self.brackets();
+        // A selected word (within one line) is highlighted wherever else it appears on screen.
+        let word = sel.clone().filter(|r| r.len() <= 100).map(|r| self.doc.bytes(r)).filter(|w| w.iter().all(|&c| class(c) == 1));
         let mut widest = 0.0f32;
         let mut y = rect.top() - (vs.top - first as f64) as f32 * self.height(&l, first);
         let mut n = first;
@@ -1072,6 +1357,23 @@ impl Editor {
                     }
                 }
             }
+            if let Some(w) = &word {
+                for i in memchr::memmem::find_iter(&b, w).take(200) {
+                    let j = i + w.len();
+                    if (i == 0 || class(b[i - 1]) != 1) && b.get(j).is_none_or(|&c| class(c) != 1) {
+                        for r in span(i, j) {
+                            text.rect_filled(r, 2.0, t.matches.gamma_multiply(0.35));
+                        }
+                    }
+                }
+            }
+            if let Some((p, q)) = pair {
+                for at in [p, q].into_iter().filter(|&x| x >= s && x < le) {
+                    for r in span(at - s, at - s + 1) {
+                        text.rect_filled(r, 2.0, t.matches.gamma_multiply(0.6));
+                    }
+                }
+            }
             if let Some(r) = &sel
                 && r.start <= le
                 && r.end > s
@@ -1092,6 +1394,44 @@ impl Editor {
                 let c = place(c);
                 let colour = if active { t.cursor } else { t.cursor.gamma_multiply(0.35) };
                 text.rect_filled(Rect::from_min_max(pos2(c.left() - 1.0, c.top()), pos2(c.left() + 1.0, c.bottom())), 1.0, colour);
+            }
+            if v.whitespace {
+                // One display char per glyph; a tab is drawn as 4 spaces.
+                let mut kinds = Vec::with_capacity(b.len());
+                for c in String::from_utf8_lossy(&b).chars() {
+                    match c {
+                        '\t' => kinds.extend([2u8, 3, 3, 3]),
+                        ' ' => kinds.push(1),
+                        _ => kinds.push(0),
+                    }
+                }
+                let mark = (1.0, t.numbers);
+                let mut k = 0;
+                for row in &g.rows {
+                    let cy = o.y + (row.min_y() + row.max_y()) / 2.0;
+                    for gl in &row.glyphs {
+                        let x = o.x + row.pos.x + gl.pos.x;
+                        match kinds.get(k) {
+                            Some(1) => {
+                                text.circle_filled(pos2(x + gl.advance_width / 2.0, cy), 1.2, t.numbers);
+                            }
+                            Some(2) => {
+                                let (a, z) = (x + 2.0, x + gl.advance_width * 4.0 - 3.0);
+                                text.line_segment([pos2(a, cy), pos2(z, cy)], mark);
+                                text.line_segment([pos2(z - 3.0, cy - 3.0), pos2(z, cy)], mark);
+                                text.line_segment([pos2(z - 3.0, cy + 3.0), pos2(z, cy)], mark);
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+                if n + 1 < lines
+                    && let Some(row) = g.rows.last()
+                {
+                    let end = pos2(o.x + row.pos.x + row.size.x + 2.0, o.y + row.min_y());
+                    text.text(end, Align2::LEFT_TOP, "¶", font.clone(), t.numbers);
+                }
             }
             text.galley(o, g.clone(), fg);
             if v.gutter {
@@ -1235,7 +1575,7 @@ mod tests {
         e.insert(&[b"start ".as_slice(), &b"x".repeat(3000), b" end\nshort"].concat(), false);
         (e.cursor, e.anchor) = (0, None);
         let ctx = egui::Context::default();
-        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: false, highlight: None };
+        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: false, highlight: None, whitespace: false };
         let mut vs = PaneView::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
         let frame = |events: Vec<Event>, vs: &mut PaneView, e: &mut Editor| {
@@ -1284,7 +1624,7 @@ mod tests {
         e.insert(&[b"word ".repeat(400).as_slice(), b"\nshort"].concat(), false);
         (e.cursor, e.anchor) = (0, None);
         let ctx = egui::Context::default();
-        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: true, highlight: None };
+        let view = View { font: FontId::monospace(14.0), theme: Theme::from_pair(Color32::BLACK, Color32::WHITE), gutter: true, spacing: 1.25, wrap: true, highlight: None, whitespace: false };
         let mut vs = PaneView { top: 0.0, scroll_x: 50.0 };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let frame = |events: Vec<Event>, vs: &mut PaneView, e: &mut Editor| {
@@ -1482,5 +1822,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn word_line_and_bracket_editing() {
+        let mut e = Editor::new(0);
+        e.doc.crlf = false;
+        e.insert(b"    foo_bar(x, y) + z\nnext line", false);
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(14.0);
+        let key = |e: &mut Editor, k: Key, m: Modifiers| e.key(&ctx, &font, k, m);
+
+        // Ctrl+Left/Right stop at word starts and cross lines at the ends
+        e.cursor = 0;
+        let mut stops = Vec::new();
+        for _ in 0..9 {
+            key(&mut e, Key::ArrowRight, Modifiers::COMMAND);
+            stops.push(e.cursor);
+        }
+        assert_eq!(stops, [4, 11, 12, 13, 15, 16, 18, 20, 21]);
+        key(&mut e, Key::ArrowRight, Modifiers::COMMAND);
+        assert_eq!(e.cursor, 22, "line end crosses to the next line");
+        key(&mut e, Key::ArrowLeft, Modifiers::COMMAND);
+        assert_eq!(e.cursor, 21);
+        key(&mut e, Key::ArrowLeft, Modifiers::COMMAND);
+        assert_eq!(e.cursor, 20);
+
+        // double-click word, including just after it; a run of spaces; a lone bracket
+        assert_eq!(e.word_at(6), 4..11);
+        assert_eq!(e.word_at(11), 4..11);
+        assert_eq!(e.word_at(1), 0..4);
+        assert_eq!(e.word_at(16), 15..16);
+
+        // Ctrl+Backspace deletes back to the word start
+        e.cursor = 11;
+        key(&mut e, Key::Backspace, Modifiers::COMMAND);
+        assert!(text(&e).starts_with("    (x, y)"));
+        e.undo_redo(false);
+
+        // brackets pair up both ways
+        e.cursor = 11;
+        assert_eq!(e.bracket_pair(), Some((11, 16)));
+        e.cursor = 17;
+        assert_eq!(e.bracket_pair(), Some((16, 11)));
+
+        // Ctrl+L selects the line, again adds the next
+        e.cursor = 3;
+        e.select_line();
+        assert_eq!(e.selection(), Some(0..22));
+        e.select_line();
+        assert_eq!(e.selection(), Some(0..31));
+
+        // Enter keeps the indentation
+        e.anchor = None;
+        e.cursor = 15;
+        key(&mut e, Key::Enter, Modifiers::NONE);
+        assert!(text(&e).starts_with("    foo_bar(x, \n    y)"), "{}", text(&e));
+        e.undo_redo(false);
+
+        // Tab on several lines indents them, Shift+Tab takes it back off
+        (e.anchor, e.cursor) = (Some(2), 25);
+        key(&mut e, Key::Tab, Modifiers::NONE);
+        assert_eq!(text(&e), "\t    foo_bar(x, y) + z\n\tnext line");
+        key(&mut e, Key::Tab, Modifiers::SHIFT);
+        key(&mut e, Key::Tab, Modifiers::SHIFT);
+        assert_eq!(text(&e), "foo_bar(x, y) + z\nnext line");
+
+        // Alt+Down / Alt+Up move the line and the cursor with it
+        e.anchor = None;
+        e.cursor = 2;
+        key(&mut e, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(text(&e), "next line\nfoo_bar(x, y) + z");
+        assert_eq!(e.cursor, 12);
+        key(&mut e, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(text(&e), "foo_bar(x, y) + z\nnext line");
+        assert_eq!(e.cursor, 2);
+        key(&mut e, Key::ArrowUp, Modifiers::ALT); // already at the top: nothing
+        assert_eq!(text(&e), "foo_bar(x, y) + z\nnext line");
+    }
+
+    #[test]
+    fn move_lines_keeps_crlf() {
+        let mut e = Editor::new(0);
+        e.insert(b"a\r\nb\r\nc", false);
+        e.cursor = 0;
+        e.move_lines(false);
+        assert_eq!(text(&e), "b\r\na\r\nc");
+        assert_eq!(e.cursor, 3);
+    }
+
+    #[test]
+    fn notices_other_programs_changing_the_file() {
+        let p = std::env::temp_dir().join(format!("te-disk-{}.txt", std::process::id()));
+        std::fs::write(&p, "one").unwrap();
+        let wait = |e: &mut Editor| while e.loading.is_some() {
+            e.poll();
+        };
+        let mut e = Editor::open(0, p.clone());
+        wait(&mut e);
+        e.check_disk();
+        assert!(e.loading.is_none() && !e.disk_changed, "unchanged: nothing happens");
+        // unedited: reloads by itself
+        std::fs::write(&p, "two!").unwrap();
+        e.check_disk();
+        wait(&mut e);
+        assert_eq!(text(&e), "two!");
+        // edited: asks instead, once
+        e.insert(b"mine ", false);
+        std::fs::write(&p, "three").unwrap();
+        e.check_disk();
+        assert!(e.disk_changed && e.loading.is_none());
+        std::fs::write(&p, "three, again").unwrap();
+        e.check_disk();
+        assert!(e.disk_changed, "asks again after another change");
+        e.ignore_disk();
+        std::fs::write(&p, "four").unwrap();
+        e.check_disk();
+        assert!(!e.disk_changed, "ignored until reopened");
+        assert_eq!(text(&e), "mine two!");
+        let _ = std::fs::remove_file(&p);
     }
 }
